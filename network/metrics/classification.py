@@ -165,7 +165,11 @@ class ClassificationMetrics:
         fig.tight_layout()
         return fig
 
-    def plot_logits(self, class_names):
+    def plot_logits(self, class_names, make_figures: bool = True):
+        """Score histograms and ROC curves per class, and the AUCs.
+
+        With ``make_figures=False`` only the AUCs are computed (no matplotlib).
+        """
         results = {}
         auc_scores = {}
         auc_scores_valid = {}
@@ -183,7 +187,7 @@ class ClassificationMetrics:
         bin_centers = 0.5 * (self.bins[1:] + self.bins[:-1])
         bin_widths = np.diff(self.bins)
 
-        for true_cls in range(self.num_classes):
+        for true_cls in range(self.num_classes if make_figures else 0):
             fig = plt.figure(figsize=(10, 8))
 
             for cls in range(self.num_classes):
@@ -231,7 +235,6 @@ class ClassificationMetrics:
 
         # === 2. ROC Plot ===
         for target_cls in range(self.num_classes):
-            fig_roc, ax_roc = plt.subplots(figsize=(8, 6))
             y_true_list = np.array([])
             y_score_list = np.array([])
             y_true_list_valid = np.array([])
@@ -267,9 +270,12 @@ class ClassificationMetrics:
             fpr_valid, tpr_valid, _ = roc_curve(y_true_list_valid, y_score_list_valid, sample_weight=weights_valid)
             auc_valid = auc(fpr_valid, tpr_valid)
             auc_scores_valid[target_cls] = auc_valid
+            if not make_figures:
+                continue
 
-            plt.plot(fpr, tpr, color=colors[target_cls], lw=2, label=f"AUC = {roc_auc:.3f}")
-            plt.plot(fpr_valid, tpr_valid, '--', color=colors[target_cls], lw=2, label=f"AUC[valid] = {auc_valid:.3f}")
+            fig_roc, ax_roc = plt.subplots(figsize=(8, 6))
+            plt.plot(fpr, tpr, color=colors[target_cls % len(colors)], lw=2, label=f"AUC = {roc_auc:.3f}")
+            plt.plot(fpr_valid, tpr_valid, '--', color=colors[target_cls % len(colors)], lw=2, label=f"AUC[valid] = {auc_valid:.3f}")
             plt.plot([0, 1], [0, 1], 'k--', lw=1)
             plt.xlim([0.0, 1.0])
             plt.ylim([0.0, 1.05])
@@ -339,6 +345,7 @@ def shared_epoch_end(
         logger,
         module=None,
         prefix: str = "",
+        make_figures: bool = True,
 ):
     import wandb
 
@@ -352,20 +359,23 @@ def shared_epoch_end(
             train_matrix=metrics_train.matrix if metrics_train else None,
         )
 
-        fig_cm = metrics_valid.plot_cm(class_names=num_classes)
-        logger.log({
-            # "classification/CM": wandb.Image(fig_cm)
-            f"{prefix}classification/CM": fig_cm
-        })
-        plt.close(fig_cm)
-
-        fig_logits, fig_rocs, aucs, aucs_valid = metrics_valid.plot_logits(class_names=num_classes)
-        for i, class_name in enumerate(num_classes):
+        if make_figures:
+            fig_cm = metrics_valid.plot_cm(class_names=num_classes)
             logger.log({
-                f"{prefix}classification/logits_{class_name}": wandb.Image(fig_logits[i])
-                # f"classification/logits_{class_name}": fig_logits[i]
+                # "classification/CM": wandb.Image(fig_cm)
+                f"{prefix}classification/CM": fig_cm
             })
-            plt.close(fig_logits[i])
+            plt.close(fig_cm)
+
+        fig_logits, fig_rocs, aucs, aucs_valid = metrics_valid.plot_logits(
+            class_names=num_classes, make_figures=make_figures)
+        for i, class_name in enumerate(num_classes):
+            if i in fig_logits:
+                logger.log({
+                    f"{prefix}classification/logits_{class_name}": wandb.Image(fig_logits[i])
+                    # f"classification/logits_{class_name}": fig_logits[i]
+                })
+                plt.close(fig_logits[i])
 
             if i in fig_rocs:
                 logger.log({
@@ -373,6 +383,7 @@ def shared_epoch_end(
                 })
                 plt.close(fig_rocs[i])
 
+            if i in aucs_valid:
                 logger.log({
                     f"{prefix}classification/train_auc_{class_name}": aucs[i]
                 })

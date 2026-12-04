@@ -12,12 +12,35 @@ from evenet.utilities.debug_tool import time_decorator
 from typing import Dict
 import copy
 from scipy.spatial.distance import jensenshannon
+from evenet.network.metrics.generation_stats import (
+    EventSummaryVectorizer,
+    GaussianMoments,
+    NeutrinoVectorizer,
+    ResidualStats,
+    wasserstein1_from_histograms,
+)
 import logging
 
 
 logger = logging.getLogger(__name__)
 
 class GenerationMetrics:
+    """Generation quality, accumulated over an evaluation epoch.
+
+    Population level, every target: per-feature histograms, from which the
+    Jensen-Shannon divergence and the 1-D Wasserstein distance (W1, in the
+    stored feature units, e.g. log1p(pt)) are computed per class.
+
+    Event level, neutrino generation only (generated neutrino slot k is
+    compared with true neutrino k): Pearson correlation and residual
+    bias/resolution of ``generated - truth`` per feature and class.
+
+    Joint: Fréchet physics distance (FPD) per class (and ``all``) between truth and
+    generated events, on (px, py, pz) of all neutrino slots, and, for the
+    point cloud, on permutation-invariant event summaries (HT, leading pT,
+    total mass, ...), since a fully generated object has no true partner.
+    """
+
     def __init__(
             self, device, class_names,
             sequential_feature_names,
@@ -62,6 +85,11 @@ class GenerationMetrics:
         self.histogram_2d = dict()
         self.pearson_stats = dict()
 
+        self.residuals = ResidualStats()
+        self.moments = GaussianMoments()
+        self.neutrino_vectors = NeutrinoVectorizer(invisible_feature_names)
+        self.event_summaries = EventSummaryVectorizer(sequential_feature_names, target_event_index)
+
         self.special_bins = dict()
         self.special_bins_centers = dict()
         if special_bin_configs is not None:
@@ -87,6 +115,7 @@ class GenerationMetrics:
         process_id = input_set['classification'] if 'classification' in input_set else torch.zeros_like(
             input_set['conditions_mask']).long()  # (batch_size, 1)
         masking = dict()
+        vector_sets = dict()
 
         do_recon = True
         do_truth = True
@@ -162,6 +191,11 @@ class GenerationMetrics:
                 process_name=f"PointCloud",
             )
 
+            if self.event_summaries.available:
+                vector_sets["point cloud"] = (
+                    self.event_summaries, generated_distribution, input_set["x"], input_set["x_mask"],
+                )
+
             for i in range(data_shape[-1]):
                 if i in self.target_event_index:
                     masking[f"point cloud-{self.sequential_feature_names[i]}"] = input_set["x_mask"]
@@ -198,72 +232,63 @@ class GenerationMetrics:
                 remove_padding=False,
             )
 
+            if self.neutrino_vectors.available:
+                vector_sets["neutrino"] = (
+                    self.neutrino_vectors, generated_distribution, input_set["x_invisible"],
+                    input_set["x_invisible_mask"],
+                )
+
             for i in range(data_shape[-1]):
                 masking[f"neutrino-{self.invisible_feature_names[i]}"] = input_set["x_invisible_mask"]
                 predict_distribution[f"neutrino-{self.invisible_feature_names[i]}"] = generated_distribution[..., i]
                 truth_distribution[f"neutrino-{self.invisible_feature_names[i]}"] = input_set['x_invisible'][..., i]
 
-        # --------------- working line -----------------
-        for distribution_name, distribution in predict_distribution.items():
+        process_id = process_id.flatten().detach().cpu().numpy()
 
-            num_bins = self.num_bins
-            if distribution_name in self.special_bins:
-                num_bins = len(self.special_bins_centers[distribution_name])
+        for distribution_name, distribution in predict_distribution.items():
+            hist_bins = self.special_bins.get(distribution_name, self.bins)
+            num_bins = len(hist_bins) - 1
+            paired = distribution_name.startswith("neutrino-")
 
             if distribution_name not in self.histogram:
-                self.histogram[distribution_name] = {
-                    class_name: np.zeros(num_bins)
-                    for class_name in self.class_names
-                }
-            if distribution_name not in self.truth_histogram:
-                self.truth_histogram[distribution_name] = {
-                    class_name: np.zeros(num_bins)
-                    for class_name in self.class_names
-                }
+                for store in (self.histogram, self.truth_histogram):
+                    store[distribution_name] = {name: np.zeros(num_bins) for name in self.class_names}
+                if paired:
+                    self.histogram_2d[distribution_name] = {
+                        name: np.zeros((num_bins, num_bins)) for name in self.class_names
+                    }
+                    self.pearson_stats[distribution_name] = {
+                        name: {'sum_x': 0.0, 'sum_y': 0.0, 'sum_xx': 0.0, 'sum_yy': 0.0, 'sum_xy': 0.0, 'n': 0}
+                        for name in self.class_names
+                    }
 
-            if distribution_name not in self.histogram_2d:
-                self.histogram_2d[distribution_name] = {
-                    class_name: np.zeros((num_bins, num_bins))
-                    for class_name in self.class_names
-                }
-
-            if distribution_name not in self.pearson_stats:
-                self.pearson_stats[distribution_name] = {
-                    class_name: {
-                        'sum_x': 0.0, 'sum_y': 0.0,
-                        'sum_xx': 0.0, 'sum_yy': 0.0,
-                        'sum_xy': 0.0, 'n': 0
-                    } for class_name in self.class_names
-                }
+            # One device-to-host copy per distribution; classes are split on the host.
+            pred_all = distribution.detach().float().cpu().numpy()
+            truth_all = truth_distribution[distribution_name].detach().float().cpu().numpy()
+            mask_all = None
+            if distribution_name in masking and distribution.size() == masking[distribution_name].size():
+                mask_all = masking[distribution_name].detach().bool().cpu().numpy()
+            truth_all = truth_all.reshape(pred_all.shape) if truth_all.size == pred_all.size else truth_all
 
             for class_index, class_name in enumerate(self.class_names):
-                class_mask = (process_id == class_index)
-                if distribution_name in masking and (
-                        predict_distribution[distribution_name].size() == masking[distribution_name].size()):
-                    # Masking for point cloud
-                    total_mask = masking[distribution_name][class_mask].flatten()
-                    pred = predict_distribution[distribution_name][class_mask].flatten()[
-                        total_mask].detach().cpu().numpy()
-                    truth = truth_distribution[distribution_name][class_mask].flatten()[
-                        total_mask].detach().cpu().numpy()
+                class_mask = process_id == class_index
+                if not class_mask.any():
+                    continue
+                if mask_all is not None:
+                    total_mask = mask_all[class_mask].flatten()
+                    pred = pred_all[class_mask].flatten()[total_mask]
+                    truth = truth_all[class_mask].flatten()[total_mask]
                 else:
-                    pred = predict_distribution[distribution_name][class_mask].detach().cpu().numpy()
-                    truth = truth_distribution[distribution_name][class_mask].flatten().detach().cpu().numpy()
+                    pred = pred_all[class_mask].flatten()
+                    truth = truth_all[class_mask].flatten()
 
-                hist_bins = self.bins
-                if distribution_name in self.special_bins:
-                    hist_bins = self.special_bins[distribution_name]
+                self.histogram[distribution_name][class_name] += np.histogram(pred, bins=hist_bins)[0]
+                self.truth_histogram[distribution_name][class_name] += np.histogram(truth, bins=hist_bins)[0]
 
-                hist, _ = np.histogram(pred, bins=hist_bins)
-                self.histogram[distribution_name][class_name] += hist
-
-                hist, _ = np.histogram(truth, bins=hist_bins)
-                self.truth_histogram[distribution_name][class_name] += hist
-
-                hist2d, _, _ = np.histogram2d(pred, truth, bins=[hist_bins, hist_bins])
-                self.histogram_2d[distribution_name][class_name] += hist2d
-
-                # Pearson stats
+                if not paired:
+                    continue
+                self.histogram_2d[distribution_name][class_name] += np.histogram2d(
+                    pred, truth, bins=[hist_bins, hist_bins])[0]
                 stats = self.pearson_stats[distribution_name][class_name]
                 stats['sum_x'] += pred.sum()
                 stats['sum_y'] += truth.sum()
@@ -271,6 +296,27 @@ class GenerationMetrics:
                 stats['sum_yy'] += (truth ** 2).sum()
                 stats['sum_xy'] += (pred * truth).sum()
                 stats['n'] += pred.shape[0]
+                self.residuals.update(
+                    f"{distribution_name}|{class_name}", pred, truth,
+                    periodic=distribution_name.endswith("-phi"),
+                )
+
+        for target, (vectorize, generated, truth, mask) in vector_sets.items():
+            generated = generated.detach().float().cpu().numpy()
+            truth = truth.detach().float().cpu().numpy()
+            mask = mask.detach().bool().cpu().numpy().reshape(generated.shape[:2])
+            generated_vectors = vectorize(generated, mask)
+            truth_vectors = vectorize(truth, mask)
+            # Per class, plus "all": every event in one Gaussian, a single headline number.
+            self.moments.update(f"{target}|all", "generated", generated_vectors)
+            self.moments.update(f"{target}|all", "truth", truth_vectors)
+            for class_index, class_name in enumerate(self.class_names):
+                class_mask = process_id == class_index
+                if not class_mask.any():
+                    continue
+                key = f"{target}|{class_name}"
+                self.moments.update(key, "generated", generated_vectors[class_mask])
+                self.moments.update(key, "truth", truth_vectors[class_mask])
 
     def reset(self):
         self.histogram = dict()
@@ -278,6 +324,8 @@ class GenerationMetrics:
 
         self.histogram_2d = dict()
         self.pearson_stats = dict()
+        self.residuals.reset()
+        self.moments.reset()
 
     def reduce_across_gpus(self):
         if not torch.distributed.is_initialized():
@@ -298,9 +346,12 @@ class GenerationMetrics:
         for name, stats_group in self.pearson_stats.items():
             for class_name, stats in stats_group.items():
                 for key in ['sum_x', 'sum_y', 'sum_xx', 'sum_yy', 'sum_xy', 'n']:
-                    tensor = torch.tensor(stats[key], dtype=torch.float32, device=self.device)
+                    tensor = torch.tensor(stats[key], dtype=torch.float64, device=self.device)
                     torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.SUM)
                     stats[key] = tensor.item()
+
+        self.residuals.reduce(self.device)
+        self.moments.reduce(self.device)
 
     def plot_histogram_func(
             self,
@@ -371,67 +422,91 @@ class GenerationMetrics:
         ax.set_title(title)
         return fig
 
+    def _bins_for(self, name):
+        if name in self.special_bins:
+            return self.special_bins[name], self.special_bins_centers[name]
+        return self.bins, self.bin_centers
+
     def plot_histogram(self):
+        """Figures only: truth vs generated per feature, and 2-D maps for neutrinos."""
         figs = dict()
-
-        jsd_results = dict()
         for name in self.histogram:
-            bin_centers = self.bin_centers
-            bin_widths = np.diff(self.bins)
-
-            if name in self.special_bins:
-                bin_widths = np.diff(self.special_bins[name])
-                bin_centers = self.special_bins_centers[name]
-
-            figs[f"{name}-1d"], jsd = self.plot_histogram_func(
+            bins, bin_centers = self._bins_for(name)
+            figs[f"{name}-1d"], _ = self.plot_histogram_func(
                 self.truth_histogram[name],
                 self.histogram[name],
-                bin_widths=bin_widths,
+                bin_widths=np.diff(bins),
                 bin_centers=bin_centers,
             )
-            for cls_name, score in jsd.items():
-                jsd_results[f"{name}-{cls_name}"] = score
-
-            for class_name in self.class_names:
-                if class_name not in jsd:
+            for class_name in self.histogram_2d.get(name, {}):
+                if self.histogram[name][class_name].sum() == 0:
                     continue
-                if 'neutrino' not in name:
-                    continue
-
-                fig = self.plot_histogram2d_func(
+                figs[f"2D_{name}_{class_name}"] = self.plot_histogram2d_func(
                     self.histogram_2d[name][class_name],
                     x_centers=bin_centers,
                     y_centers=bin_centers,
                     title=f"2D Histogram {name} - {class_name}"
                 )
-                figs[f"2D_{name}_{class_name}"] = fig
+        return figs
 
-        # Pearson correlation
-        pearson_results = dict()
-        for name in self.pearson_stats:
-            if 'neutrino' not in name:
-                continue
+    def summary(self) -> dict[str, float]:
+        """All scalars, keyed ``<category>/<quantity>/<feature>-<class>``."""
+        results = dict()
 
-            pearson_results[name] = dict()
+        for name in self.histogram:
+            category, feature = _split_name(name)
+            bins, _ = self._bins_for(name)
             for class_name in self.class_names:
-
-                if class_name not in jsd_results:
+                generated = self.histogram[name][class_name]
+                truth = self.truth_histogram[name][class_name]
+                if generated.sum() <= 0 or truth.sum() <= 0:
                     continue
+                tag = f"{feature}-{class_name}"
+                results[f"{category}/jsd/{tag}"] = float(
+                    jensenshannon(truth / truth.sum(), generated / generated.sum()))
+                results[f"{category}/w1/{tag}"] = wasserstein1_from_histograms(truth, generated, bins)
 
-                stats = self.pearson_stats[name][class_name]
+        for name, groups in self.pearson_stats.items():
+            category, feature = _split_name(name)
+            for class_name, stats in groups.items():
                 n = stats['n']
+                if n < 2:
+                    continue
                 numerator = n * stats['sum_xy'] - stats['sum_x'] * stats['sum_y']
                 denominator = np.sqrt(
-                    (n * stats['sum_xx'] - stats['sum_x'] ** 2) *
-                    (n * stats['sum_yy'] - stats['sum_y'] ** 2)
+                    max(n * stats['sum_xx'] - stats['sum_x'] ** 2, 0.0)
+                    * max(n * stats['sum_yy'] - stats['sum_y'] ** 2, 0.0)
                 )
-                if denominator == 0:
-                    r = 0.0
-                else:
-                    r = numerator / denominator
-                pearson_results[name][class_name] = r
+                results[f"{category}/pearson/{feature}-{class_name}"] = (
+                    float(numerator / denominator) if denominator > 0 else 0.0
+                )
 
-        return figs, pearson_results, jsd_results
+        for key, (bias, resolution) in self.residuals.compute().items():
+            name, class_name = key.split("|", 1)
+            category, feature = _split_name(name)
+            results[f"{category}/bias/{feature}-{class_name}"] = bias
+            results[f"{category}/resolution/{feature}-{class_name}"] = resolution
+
+        for key, value in self.moments.compute().items():
+            target, class_name = key.split("|", 1)
+            category, _ = _split_name(f"{target}-")
+            results[f"{category}/fpd/{class_name}"] = value
+
+        return {name: value for name, value in results.items() if value is not None}
+
+
+_CATEGORIES = {
+    "neutrino-": "generation-invisible",
+    "point cloud-": "generation-event",
+    "global-": "generation-global",
+}
+
+
+def _split_name(name: str) -> tuple[str, str]:
+    for prefix, category in _CATEGORIES.items():
+        if name.startswith(prefix):
+            return category, name[len(prefix):]
+    return "generation-global", name  # e.g. num_vectors
 
 
 @time_decorator(name="[Generation] shared_step")
@@ -521,15 +596,18 @@ def shared_step(
             recon_gen_loss = recon_gen_loss + generation_loss[generation_target]
             loss_head_dict["generation-recon"] = recon_gen_loss
 
-        if diffusion_on and update_metric:
-            gen_metrics.update(
-                model=model,
-                input_set=batch,
-                num_steps_global=num_steps_global,
-                num_steps_point_cloud=num_steps_point_cloud,
-                num_steps_neutrino=num_steps_neutrino,
-                schedules=schedules,
-            )
+    # Once per batch: update() samples every enabled generation target itself.
+    # (Calling it per target repeated all diffusion sampling and counted each
+    # event several times in the histograms.)
+    if diffusion_on and update_metric and outputs:
+        gen_metrics.update(
+            model=model,
+            input_set=batch,
+            num_steps_global=num_steps_global,
+            num_steps_point_cloud=num_steps_point_cloud,
+            num_steps_neutrino=num_steps_neutrino,
+            schedules=schedules,
+        )
 
     loss = (global_gen_loss * global_loss_scale + recon_gen_loss * event_loss_scale + truth_gen_loss * invisible_loss_scale) / len(
         outputs)
@@ -544,7 +622,13 @@ def shared_epoch_end(
         metrics_valid: GenerationMetrics,
         metrics_train: GenerationMetrics,
         logger,
+        make_figures: bool = True,
 ):
+    """Reduce, log scalars (and figures if ``make_figures``) on rank 0, reset.
+
+    Training-side metrics, when given, are reduced and reset only: the
+    generation summary is reported for validation.
+    """
     import wandb
 
     metrics_valid.reduce_across_gpus()
@@ -552,41 +636,16 @@ def shared_epoch_end(
         metrics_train.reduce_across_gpus()
 
     if global_rank == 0:
-        category_map = {
-            "neutrino-": "generation-invisible",
-            "point cloud-": "generation-event",
-            "global-": "generation-global"
-        }
-        figs, extra, jsd_results = metrics_valid.plot_histogram()
-        for name, fig in figs.items():
-
-            for prefix, category in category_map.items():
-                if prefix in name:
-                    tag = name.replace(prefix, "")
-                    logger.log({f"{category}/{tag}": wandb.Image(fig)})
-                    break
-
-            plt.close(fig)
-
-        for name in extra:
-            for class_name, value in extra[name].items():
-                # logger.log({f"generation/pearson_{name}_{class_name}": value})
-
-                for prefix, category in category_map.items():
-                    if prefix in name:
-                        tag = name.replace(prefix, "")
-                        logger.log({f"{category}/pearson/{tag}_{class_name}": value})
-                        break
-
-        for _ in jsd_results:
-            for jsd_name, jsd_score in jsd_results.items():
-                # logger.log({f"generation/jsd_{jsd_name}": jsd_score})
-
-                for prefix, category in category_map.items():
-                    if prefix in jsd_name:
-                        tag = jsd_name.replace(prefix, "")
-                        logger.log({f"{category}/jsd/{tag}": jsd_score})
-                        break
+        logger.log(metrics_valid.summary())
+        if make_figures:
+            for name, fig in metrics_valid.plot_histogram().items():
+                if name.startswith("2D_"):
+                    category, tag = _split_name(name[len("2D_"):])
+                    tag = f"2D_{tag}"
+                else:
+                    category, tag = _split_name(name)
+                logger.log({f"{category}/{tag}": wandb.Image(fig)})
+                plt.close(fig)
 
     metrics_valid.reset()
     if metrics_train:

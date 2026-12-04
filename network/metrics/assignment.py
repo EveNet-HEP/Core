@@ -785,12 +785,39 @@ class SingleProcessAssignmentMetrics:
             )
 
             for log_name, log in return_log_tmp.items():
-                variable_name = log_name.replace("train_", "").replace("pred_", "")
+                # pred_x -> x (validation); train_x stays train_x. Both used to
+                # map to x, so the training value silently replaced validation.
+                variable_name = log_name.replace("pred_", "")
                 if variable_name not in return_log:
                     return_log[variable_name] = dict()
                 return_log[variable_name][f"{self.process}/{name}"] = log
 
         return return_plot, return_log
+
+    def mass_spectrum_logs(self):
+        """The scalars of ``plot_mass_spectrum`` (validation) without drawing.
+
+        accuracy: correct / (correct + wrong) reconstructed candidates;
+        mass, resolution: mean and width of a Gaussian fitted to the
+        reconstructed mass spectrum.
+        """
+        def gauss(x, a, mu, sigma):
+            return a * np.exp(-(x - mu) ** 2 / (2 * sigma ** 2))
+
+        bin_widths = np.diff(self.bins)
+        return_log = {"accuracy": {}, "mass": {}, "resolution": {}}
+        for name in self.truth_metrics:
+            correct = self.predict_metrics_correct[name]["mass"]
+            wrong = self.predict_metrics_wrong[name]["mass"]
+            key = f"{self.process}/{name}"
+            return_log["accuracy"][key] = correct.sum() / (correct.sum() + wrong.sum() + 1e-8)
+            total = (correct + wrong) / np.maximum(1, (correct + wrong).sum() * bin_widths)
+            try:
+                popt, _ = curve_fit(gauss, self.bin_centers, total, p0=[np.max(total), 100, 10])
+                return_log["mass"][key], return_log["resolution"][key] = popt[1], popt[2]
+            except RuntimeError:
+                return_log["mass"][key] = return_log["resolution"][key] = None
+        return return_log
 
     def plot_score_func(self,
                         correct_score,
@@ -1182,7 +1209,9 @@ def shared_epoch_end(
         metrics_valid,
         metrics_train,
         logger,
+        make_figures: bool = True,
 ):
+    """``make_figures=False`` logs the scalars only (no matplotlib)."""
     import wandb
 
     for process in metrics_valid:
@@ -1210,6 +1239,11 @@ def shared_epoch_end(
                 metrics_train[process].predict_metrics_correct,
                 metrics_train[process].predict_metrics_wrong,
             )
+
+            if not make_figures:
+                for name, log_set in metrics_valid[process].mass_spectrum_logs().items():
+                    logger.log({f"{set_name}/{name}": log for set_name, log in log_set.items()})
+                continue
 
             figs, logs = metrics_valid[process].plot_mass_spectrum()
             for name, log_set in logs.items():

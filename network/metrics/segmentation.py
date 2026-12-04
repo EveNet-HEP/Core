@@ -578,7 +578,9 @@ def shared_epoch_end(
     logger,
     prefix: str = "",
     wandb_mode: str = "full",
+    make_figures: bool = True,
 ):
+    """``make_figures=False`` skips every figure and table (scalars only)."""
     import wandb
 
     if wandb_mode not in ("compact", "full"):
@@ -592,17 +594,18 @@ def shared_epoch_end(
             metrics_train.matrix_number if metrics_train is not None else None,
             metrics_train.score_distribution if metrics_train is not None else None
         )
-        fig_cm, fig_cm_num = metrics_valid.plot_cm(normalize=True)
-        logger.log({
-            f"{prefix}segmentation/CM": wandb.Image(fig_cm),
-            f"{prefix}segmentation/CM-number": wandb.Image(fig_cm_num),
+        if make_figures:
+            fig_cm, fig_cm_num = metrics_valid.plot_cm(normalize=True)
+            logger.log({
+                f"{prefix}segmentation/CM": wandb.Image(fig_cm),
+                f"{prefix}segmentation/CM-number": wandb.Image(fig_cm_num),
 
-        })
-        plt.close(fig_cm)
-        plt.close(fig_cm_num)
+            })
+            plt.close(fig_cm)
+            plt.close(fig_cm_num)
 
         metrics, metrics_process = metrics_valid.compute_metrics()
-        if wandb_mode == "compact":
+        if wandb_mode == "compact" and make_figures:
             columns = sorted({name for values in metrics.values() for name in values})
             logger.log({
                 f"{prefix}segmentation/classes": wandb.Table(
@@ -617,7 +620,7 @@ def shared_epoch_end(
                 ),
             })
         else:
-            for cluster_name in metrics_valid.clusters_label.keys():
+            for cluster_name in (metrics_valid.clusters_label.keys() if make_figures else ()):
                 fig_score, metrics_score = metrics_valid.plot_score_distributions(cluster_name, logy=True)
                 logger.log({f"{prefix}{cluster_name}-segmentation/distribution": wandb.Image(fig_score)})
                 logger.log({f"{prefix}{cluster_name}-segmentation/{label}": value for label, value in metrics_score.items()})
