@@ -9,6 +9,13 @@ from evenet.network.layers.transformer import TransformerBlockModule
 from evenet.network.layers.utils import RandomDrop
 import torch
 from evenet.network.body.adapter import Adapter
+from evenet.network.body.pairformer import (
+    PairBias,
+    PairEmbedding,
+    ObjectToPair,
+    PairToAttentionBias,
+    PairUpdateBlock,
+)
 
 class EmbeddingStack(nn.Module):
     def __init__(self, linear_block_type: str,
@@ -183,35 +190,90 @@ class FourierEmbedding(nn.Module):
 
 
 class LocalEmbeddingLayer(nn.Module):
-    def __init__(self, input_dim, projection_dim, K, num_local=2):
+    """Embed fixed physical neighborhoods with local self-attention."""
+
+    def __init__(
+            self,
+            input_dim,
+            projection_dim,
+            K,
+            num_local=2,
+            num_heads=1,
+            dropout=0.0,
+            drop_probability=0.0,
+            norm_type="DynamicTanh",
+    ):
         super().__init__()
-        self.input_dim = input_dim
-        self.projection_dim = projection_dim
+        if K < 0:
+            raise ValueError(f"K must be non-negative, got {K}.")
+        if num_local < 0:
+            raise ValueError(f"num_local must be non-negative, got {num_local}.")
+
         self.K = K
-        self.num_local = num_local
-        self.local_embed_layer = nn.ModuleList([(LocalEmbeddingBlock(self.input_dim, self.projection_dim,
-                                                                     self.K) if i == 0 else LocalEmbeddingBlock(
-            self.projection_dim, self.projection_dim, self.K)) for i in range(self.num_local)])
+        self.local_embedding = LocalEmbeddingBlock(
+            input_dim=input_dim,
+            projection_dim=projection_dim,
+            K=K,
+        )
+        self.local_transformers = nn.ModuleList([
+            TransformerBlockModule(
+                projection_dim=projection_dim,
+                num_heads=num_heads,
+                dropout=dropout,
+                talking_head=False,
+                layer_scale=False,
+                layer_scale_init=1.0e-5,
+                drop_probability=drop_probability,
+                norm_type=norm_type,
+            )
+            for _ in range(num_local)
+        ])
 
-    def forward(self, x: Tensor, points: Tensor, mask: Tensor) -> Tensor:
-        """
+    def forward(
+            self,
+            x: Tensor,
+            points: Tensor,
+            mask: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Return [B,N,D] features plus [B,N,K] KNN indices and masks."""
+        local_features, knn_indices, neighbor_mask = self.local_embedding(
+            points=points,
+            features=x,
+            mask=mask,
+        )
 
-        :param x: shape: (batch_size, num_points, input_dim)
-        :param points: shape: (batch_size, num_points, num_features)
-        :param mask: shape: (batch_size, num_points, 1)
-        :return:
-        """
-        mask = mask.to(torch.int)
-        coord_shift = 999.0 * (mask == 0).float()
-        local_features = x
-        for idx, local_embed in enumerate(self.local_embed_layer):
-            local_features = local_embed(
-                points=coord_shift + points,
-                features=local_features
-            )  # [B, T, D]
-            points = local_features  # tihsu TODO: add mask ?
+        batch_size, num_points, num_neighbors, projection_dim = local_features.shape
+        if num_neighbors == 0:
+            return (
+                local_features.new_zeros(batch_size, num_points, projection_dim),
+                knn_indices,
+                neighbor_mask,
+            )
+        # Treat each object's K neighbors as an independent sequence.
+        flat_features = local_features.reshape(-1, num_neighbors, projection_dim)  # [B*N, K, D]
+        flat_mask = neighbor_mask.reshape(-1, num_neighbors)  # [B*N, K]
+        active_rows = flat_mask.any(dim=-1)
 
-        return local_features * mask.float()
+        if active_rows.any():
+            active_features = flat_features[active_rows]
+            active_mask = flat_mask[active_rows, :, None]
+            for transformer in self.local_transformers:
+                active_features = transformer(active_features, active_mask)
+            flat_features = flat_features.index_copy(
+                0,
+                active_rows.nonzero(as_tuple=False).squeeze(-1),
+                active_features,
+            )
+
+        local_features = flat_features.reshape(
+            batch_size, num_points, num_neighbors, projection_dim
+        )
+        neighbor_weight = neighbor_mask[..., None].to(local_features.dtype)
+        local_features = (local_features * neighbor_weight).sum(dim=2)
+        local_features = local_features / neighbor_weight.sum(dim=2).clamp_min(1.0)
+        local_features = local_features * mask.bool().to(local_features.dtype)
+
+        return local_features, knn_indices, neighbor_mask
 
 
 class LocalEmbeddingBlock(nn.Module):
@@ -221,51 +283,111 @@ class LocalEmbeddingBlock(nn.Module):
         self.input_dim = input_dim
         self.projection_dim = projection_dim
         self.mlp = nn.Sequential(
-            nn.Linear(2 * self.input_dim, 2 * self.projection_dim),
+            nn.Linear(self.input_dim, 2 * self.projection_dim),
             nn.GELU(approximate='none'),
             nn.Linear(2 * self.projection_dim, self.projection_dim),
             nn.GELU(approximate='none')
         )
 
-    def pairwise_distance(self, points):
-        r = torch.sum(points * points, dim=2, keepdim=True)  # [B, T, D]
-        m = torch.bmm(points, points.transpose(1, 2))  # [B, T, D] x [B, D, T] -> [B, T, T]
-        D = r - 2 * m + r.transpose(1, 2) + 1e-5
-        return D
+    @staticmethod
+    def pairwise_distance(points):
+        r = torch.sum(points * points, dim=2, keepdim=True)  # [B, N, 1]
+        m = torch.bmm(points, points.transpose(1, 2))  # [B, N, P] x [B, P, N]
+        return (r - 2 * m + r.transpose(1, 2)).clamp_min(0.0)
 
-    def forward(self, points, features):
-        distances = self.pairwise_distance(points)  # uses custom pairwise function, not torch.cdist
-        _, indices = torch.topk(-distances, k=self.K + 1, dim=-1)
-        indices = indices[:, :, 1:]  # Exclude self
-        # indices Shape: (N, P, 10)
+    def find_knn(self, points: Tensor, mask: Tensor) -> tuple[Tensor, Tensor]:
+        """Find up to K valid non-self neighbors in physical coordinate space."""
+        if points.ndim != 3 or mask.ndim != 3 or mask.shape[-1] != 1:
+            raise ValueError("Expected points [B, N, D] and mask [B, N, 1].")
+        if points.shape[:2] != mask.shape[:2]:
+            raise ValueError("points and mask must share their [B, N] dimensions.")
 
-        batch_size, num_points, _ = features.shape
-        batch_indices = torch.arange(batch_size, device=features.device).view(-1, 1, 1)
-        batch_indices = batch_indices.repeat(1, num_points, self.K)
-        indices = torch.stack([batch_indices, indices], dim=-1)
-        # concat indices torch.Size([N, P, K, 2])
+        batch_size, num_points, _ = points.shape
+        num_neighbors = min(self.K, max(num_points - 1, 0))
+        if num_neighbors == 0:
+            empty_shape = (batch_size, num_points, 0)
+            return (
+                torch.empty(empty_shape, dtype=torch.long, device=points.device),
+                torch.empty(empty_shape, dtype=torch.bool, device=points.device),
+            )
 
-        # Gather neighbor features
-        neighbors = features[
-            indices[:, :, :, 0], indices[:, :, :, 1]]  # Shape: (N, P, K, C) | neighbors: torch.Size([64, 150, 10, 13])
-        knn_fts_center = features.unsqueeze(2).expand_as(
-            neighbors)  # Shape: (N, P, K, C) | knn fts center: torch.Size([64, 150, 10, 13])
-        local_features = torch.cat([neighbors - knn_fts_center, knn_fts_center],
-                                   dim=-1)  # local_features: torch.Size([N, P, K, 26]) local_features.shape[-1] Shape : 2*C
+        valid = mask.squeeze(-1).bool()
+        with torch.no_grad():
+            safe_points = torch.nan_to_num(
+                points.detach(), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            distances = self.pairwise_distance(safe_points)
+            valid_edges = valid[:, :, None] & valid[:, None, :]
+            diagonal = torch.eye(num_points, dtype=torch.bool, device=points.device)[None]
+            distances = distances.masked_fill(~valid_edges | diagonal, torch.inf)
+            neighbor_distances, indices = torch.topk(
+                distances, k=num_neighbors, dim=-1, largest=False
+            )
+            neighbor_mask = torch.isfinite(neighbor_distances)
 
-        local_features = self.mlp(local_features)
-        local_features = torch.mean(local_features, dim=2)
+        return indices, neighbor_mask
 
-        return local_features
+    def forward(
+            self,
+            points: Tensor,
+            features: Tensor,
+            mask: Tensor,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Embed relative neighbors.
+
+        features: [B, N, C]
+        indices and neighbor_mask: [B, N, K]
+        local_features: [B, N, K, D]
+        """
+        indices, neighbor_mask = self.find_knn(points, mask)
+        batch_size, num_points, num_neighbors = indices.shape
+
+        batch_indices = torch.arange(
+            batch_size, device=features.device
+        )[:, None, None]  # [B, 1, 1]
+        neighbors = features[batch_indices, indices]  # [B, N, K, C]
+        centers = features[:, :, None, :].expand_as(neighbors)  # [B, N, K, C]
+        local_inputs = centers - neighbors  # [B, N, K, C]
+
+        local_features = self.mlp(local_inputs)  # [B, N, K, D]
+        local_features = local_features * neighbor_mask[..., None].to(local_features.dtype)
+        return local_features, indices, neighbor_mask
 
 
 class PETBody(nn.Module):
     def __init__(
             self, num_feat, num_keep, feature_drop, projection_dim, local, K, num_local,
             num_layers, num_heads, drop_probability, talking_head, layer_scale,
-            layer_scale_init, dropout, mode, use_adapter: bool = False
+            layer_scale_init, dropout, mode, use_adapter: bool = False,
+            attention_bias_type: Optional[str] = None,
+            pair_input_dim: int = 0,
+            pair_dim: Optional[int] = None,
+            pair_num_heads: Optional[int] = None,
+            use_triangle_attention: bool = False,
+            use_object_to_pair: bool = False,
+            norm_type: str = "DynamicTanh",
+            use_triangle_multiplication: bool = True,
     ):
         super().__init__()
+        if K < 0:
+            raise ValueError(f"K must be non-negative, got {K}.")
+        if attention_bias_type not in (None, "SimpleAddition", "IterativeUpdate"):
+            raise ValueError(
+                "attention_bias_type must be None, 'SimpleAddition', or 'IterativeUpdate'."
+            )
+        if attention_bias_type is not None and pair_input_dim <= 0:
+            raise ValueError(
+                f"{attention_bias_type} requires a positive pair_input_dim."
+            )
+        if use_triangle_attention and attention_bias_type != "IterativeUpdate":
+            raise ValueError(
+                "use_triangle_attention is only valid with attention_bias_type='IterativeUpdate'."
+            )
+        if use_object_to_pair and attention_bias_type != "IterativeUpdate":
+            raise ValueError(
+                "use_object_to_pair is only valid with attention_bias_type='IterativeUpdate'."
+            )
+
         self.num_keep = num_keep
         self.feature_drop = feature_drop
         self.projection_dim = projection_dim
@@ -276,6 +398,11 @@ class PETBody(nn.Module):
         self.layer_scale = layer_scale
         self.layer_scale_init = layer_scale_init
         self.dropout = dropout
+        self.attention_bias_type = attention_bias_type
+        self.pair_input_dim = pair_input_dim
+        self.use_triangle_attention = use_triangle_attention
+        self.use_object_to_pair = use_object_to_pair
+        self.norm_type = norm_type
         self.mode = mode
 
         self.random_drop = RandomDrop(feature_drop if 'all' in self.mode else 0.0, num_keep)
@@ -289,16 +416,52 @@ class PETBody(nn.Module):
         self.time_embedding = FourierEmbedding(projection_dim)
         self.time_embed_linear = nn.Linear(projection_dim, 2 * projection_dim, bias=False)
 
-        if local:
-            self.local_embedding = LocalEmbeddingLayer(num_feat, projection_dim, K, num_local)
+        # K == 0 explicitly disables the kNN branch, even when local embedding is enabled.
+        self.use_local_embedding = bool(local and K > 0)
+        if self.use_local_embedding:
+            self.local_embedding = LocalEmbeddingLayer(
+                input_dim=num_feat,
+                projection_dim=projection_dim,
+                K=K,
+                num_local=num_local,
+                num_heads=num_heads,
+                dropout=dropout,
+                drop_probability=drop_probability,
+                norm_type=norm_type,
+            )
 
         self.transformer_blocks = nn.ModuleList([
             TransformerBlockModule(
                 projection_dim, num_heads, dropout, talking_head, layer_scale, layer_scale_init,
-                drop_probability
+                drop_probability, norm_type=norm_type,
             )
             for _ in range(num_layers)
         ])
+
+        if self.attention_bias_type == "SimpleAddition":
+            self.simple_pair_bias = PairBias(pair_input_dim, num_heads)
+        elif self.attention_bias_type == "IterativeUpdate":
+            pair_dim = projection_dim if pair_dim is None else pair_dim
+            pair_num_heads = num_heads if pair_num_heads is None else pair_num_heads
+            if pair_dim <= 0:
+                raise ValueError(f"pair_dim must be positive, got {pair_dim}.")
+
+            self.pair_embedding = PairEmbedding(pair_input_dim, pair_dim)
+            self.pair_update_blocks = nn.ModuleList([
+                PairUpdateBlock(
+                    pair_dim=pair_dim,
+                    num_heads=pair_num_heads,
+                    use_triangle_attention=use_triangle_attention,
+                    use_triangle_multiplication=use_triangle_multiplication,
+                )
+                for _ in range(num_layers)
+            ])
+            self.iterative_pair_bias = PairToAttentionBias(pair_dim, num_heads)
+            if self.use_object_to_pair:
+                self.object_to_pair_blocks = nn.ModuleList([
+                    ObjectToPair(projection_dim, pair_dim)
+                    for _ in range(num_layers)
+                ])
 
         self.use_adapter = use_adapter
         if self.use_adapter:
@@ -313,8 +476,14 @@ class PETBody(nn.Module):
                 input_points: Tensor,
                 mask: Tensor,
                 time: Tensor,
+                pair_representation: Optional[Tensor] = None,
+                pair_mask: Optional[Tensor] = None,
                 attn_mask: Optional[Tensor]=None,
-                time_masking: Optional[Tensor]=None) -> Tensor:
+                time_masking: Optional[Tensor]=None,
+                local_mask: Optional[Tensor]=None,
+                return_pair_states: bool = False,
+                pair_hypothesis: Optional[Tensor] = None,
+                ) -> tuple[Tensor, Optional[Tensor], Optional[Tensor]]:
         """
 
         :param input_features: input features (batch_size, num_objects, num_features)
@@ -324,8 +493,72 @@ class PETBody(nn.Module):
         :param time_masking: time masking for diffusion model usage (batch_size, num_objects, 1)
         :return:
         """
+        if pair_representation is not None:
+            if pair_representation.ndim != 4:
+                raise ValueError(
+                    "pair_representation must have shape [B, N, N, D_pair], "
+                    f"got {tuple(pair_representation.shape)}."
+                )
+            expected_pair_shape = (
+                input_features.shape[0],
+                input_features.shape[1],
+                input_features.shape[1],
+            )
+            if tuple(pair_representation.shape[:3]) != expected_pair_shape:
+                raise ValueError(
+                    "pair_representation must share [B, N, N] with input_features; "
+                    f"expected {expected_pair_shape}, got {tuple(pair_representation.shape)}."
+                )
+            if (
+                self.attention_bias_type is not None
+                and pair_representation.shape[-1] != self.pair_input_dim
+            ):
+                raise ValueError(
+                    f"Expected {self.pair_input_dim} input pair features, "
+                    f"got {pair_representation.shape[-1]}."
+                )
+            if pair_mask is None:
+                object_mask = mask.squeeze(-1).bool()
+                pair_mask = object_mask[:, :, None] & object_mask[:, None, :]
+
+        if self.attention_bias_type is not None and pair_representation is None:
+            raise ValueError(
+                f"attention_bias_type='{self.attention_bias_type}' requires pair_representation."
+            )
+        if pair_mask is not None:
+            expected_mask_shape = (
+                input_features.shape[0],
+                input_features.shape[1],
+                input_features.shape[1],
+            )
+            if tuple(pair_mask.shape) != expected_mask_shape:
+                raise ValueError(
+                    f"Expected pair_mask with shape {expected_mask_shape}, "
+                    f"got {tuple(pair_mask.shape)}."
+                )
+            pair_mask = pair_mask.bool()
+        if pair_representation is not None:
+            # Keep returned pair state independent from the caller's input tensor.
+            pair_representation = pair_representation.clone()
+
         encoded = self.random_drop(input_features)
         encoded = self.feature_embedding(encoded)
+
+        static_attention_bias = None
+        pair_input = None
+        if self.attention_bias_type == "SimpleAddition":
+            static_attention_bias = self.simple_pair_bias(pair_representation, pair_mask)
+        elif self.attention_bias_type == "IterativeUpdate":
+            pair_representation = self.pair_embedding(pair_representation, pair_mask)
+            if pair_hypothesis is not None:
+                if pair_hypothesis.shape != pair_representation.shape:
+                    raise ValueError("Pair hypothesis must match the embedded pair representation")
+                pair_representation = pair_representation + pair_hypothesis.masked_fill(
+                    ~pair_mask[..., None], 0
+                )
+            pair_input = pair_representation if return_pair_states else None
+        if pair_hypothesis is not None and self.attention_bias_type != "IterativeUpdate":
+            raise ValueError("Pair hypotheses require PET.attention_bias_type='IterativeUpdate'")
 
         time = time.unsqueeze(1).unsqueeze(1).repeat(1, encoded.shape[1], 1)
         if time_masking is not None:
@@ -339,29 +572,41 @@ class PETBody(nn.Module):
 
         encoded = torch.add(torch.mul(encoded, (1.0 + scale)), shift)
 
-        if hasattr(self, 'local_embedding'):
-            points = input_points
-            local_features = input_features
-            local_features = self.local_embedding(
-                x=local_features,
-                points=points,
-                mask=mask
+        if self.use_local_embedding:
+            local_features, _, _ = self.local_embedding(
+                x=input_features,
+                points=input_points,
+                mask=mask if local_mask is None else local_mask,
             )
             encoded = local_features + encoded  # Combine with original features
 
         skip_connection = encoded
         for itransformer, transformer_block in enumerate(self.transformer_blocks):
+            attention_bias = static_attention_bias
+            if self.attention_bias_type == "IterativeUpdate":
+                if self.use_object_to_pair:
+                    pair_representation = (
+                        pair_representation
+                        + self.object_to_pair_blocks[itransformer](encoded, pair_mask)
+                    )
+                pair_representation = self.pair_update_blocks[itransformer](
+                    pair_representation,
+                    pair_mask,
+                )
+                attention_bias = self.iterative_pair_bias(pair_representation, pair_mask)
+
             encoded = transformer_block(
                 x=encoded,
                 mask=mask,
-                attn_mask=attn_mask
+                attn_mask=attn_mask,
+                attn_bias=attention_bias,
             )
             if self.use_adapter:
                 encoded = self.adapters[itransformer](encoded)
                 encoded = encoded * mask.float()
 
-
-        return torch.add(encoded, skip_connection)
+        output = torch.add(encoded, skip_connection)
+        return output, pair_representation, pair_input
 
 
 class PositionEmbedding(nn.Module):
@@ -440,4 +685,3 @@ class PointCloudPositionalEmbedding(nn.Module):
         x = (x + position_token) * x_mask.float()
 
         return x  # (B, N, D)
-

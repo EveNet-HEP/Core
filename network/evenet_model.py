@@ -6,11 +6,14 @@ from evenet.network.layers.utils import RandomDrop
 from evenet.network.layers.invisible_input_projector import InvisibleInputProjector
 
 from evenet.network.body.normalizer import Normalizer
+from evenet.network.body.pair_creator import PairCreator
+from evenet.network.body.refinement import SegmentationPairHypothesis, sample_recycles
 from evenet.network.body.embedding import GlobalVectorEmbedding, PETBody
 from evenet.network.body.object_encoder import ObjectEncoder
 from evenet.network.heads.classification.classification_head import ClassificationHead, RegressionHead
 from evenet.network.heads.assignment.assignment_head import SharedAssignmentHead
 from evenet.network.heads.generation.generation_head import GlobalCondGenerationHead, EventGenerationHead
+from evenet.network.heads.pair_contrastive.pair_contrastive_head import PairContrastiveHead
 from evenet.network.heads.segmentation.segmentation_head import SegmentationHead
 from evenet.utilities.diffusion_sampler import get_logsnr_alpha_sigma
 from evenet.network.layers.debug_layer import PointCloudTransformer
@@ -139,8 +142,29 @@ class EveNetModel(nn.Module):
             dropout=global_embedding_cfg.dropout
         )
 
+        # Optional physics pair-feature creator.
+        pair_cfg = self.network_cfg.Body.get(
+            "PairCreator",
+            None,
+        )
+
+        self.enable_pair_creator = (
+                pair_cfg is not None
+                and len(pair_cfg.get("create", [])) > 0
+        )
+
+        if self.enable_pair_creator:
+            self.PairCreator = PairCreator(
+                event_info=self.event_info,
+                create=pair_cfg.create,
+            )
+
         # [1] Body
         pet_config = self.network_cfg.Body.PET
+        pair_input_dim = self.PairCreator.output_dim if self.enable_pair_creator else 0
+        num_local_transformers = pet_config.get("num_local_transformers", None)
+        if num_local_transformers is None:
+            num_local_transformers = pet_config.num_local_layer
         self.PET = PETBody(
             num_feat=self.sequential_input_dim,
             num_keep=pet_config.num_feature_keep,
@@ -148,7 +172,7 @@ class EveNetModel(nn.Module):
             projection_dim=pet_config.hidden_dim,
             local=pet_config.enable_local_embedding,
             K=pet_config.local_Krank,
-            num_local=pet_config.num_local_layer,
+            num_local=num_local_transformers,
             num_layers=pet_config.num_layers,
             num_heads=pet_config.num_heads,
             drop_probability=pet_config.drop_probability,
@@ -157,7 +181,32 @@ class EveNetModel(nn.Module):
             layer_scale_init=pet_config.layer_scale_init,
             dropout=pet_config.dropout,
             mode=pet_config.mode,
+            attention_bias_type=pet_config.get("attention_bias_type", None),
+            pair_input_dim=pair_input_dim,
+            pair_dim=pet_config.get("pair_dim", None),
+            pair_num_heads=pet_config.get("pair_num_heads", None),
+            use_triangle_attention=pet_config.get("use_triangle_attention", False),
+            use_triangle_multiplication=pet_config.get("use_triangle_multiplication", True),
+            use_object_to_pair=pet_config.get("use_object_to_pair", False),
+            norm_type=pet_config.get("norm_type", "DynamicTanh"),
         )
+
+        pair_contrastive_cfg = self.options.Training.Components.get(
+            "PairContrastive", {}
+        )
+        if pair_contrastive_cfg.get("include", False):
+            if not self.enable_pair_creator or pet_config.get("attention_bias_type") != "IterativeUpdate":
+                raise ValueError(
+                    "PairContrastive requires PairCreator and "
+                    "PET.attention_bias_type='IterativeUpdate'"
+                )
+            self.PairContrastive = PairContrastiveHead(
+                pair_dim=int(pet_config.pair_dim),
+                projection_dim=int(pair_contrastive_cfg.get("projection_dim", 128)),
+                symmetrize_pair=bool(
+                    pair_contrastive_cfg.get("symmetrize_pair", True)
+                ),
+            )
 
         # [2] Classification + Regression + Assignment Body
         obj_encoder_cfg = self.network_cfg.Body.ObjectEncoder
@@ -179,6 +228,17 @@ class EveNetModel(nn.Module):
         # [3] Classification Head
         if self.include_classification:
             cls_cfg = self.network_cfg.Classification
+            use_classification_pairs = bool(cls_cfg.get("use_pair_representation", False))
+            if use_classification_pairs and (
+                not self.enable_pair_creator or pet_config.get("attention_bias_type") != "IterativeUpdate"
+            ):
+                raise ValueError(
+                    "Classification.use_pair_representation requires PairCreator and "
+                    "PET.attention_bias_type='IterativeUpdate'"
+                )
+            classification_pair_dim = pet_config.get("pair_dim")
+            if classification_pair_dim is None:
+                classification_pair_dim = pet_config.hidden_dim
             self.Classification = ClassificationHead(
                 input_dim=obj_encoder_cfg.hidden_dim,
                 class_label=self.event_info.class_label.get("EVENT", None),
@@ -188,6 +248,14 @@ class EveNetModel(nn.Module):
                 skip_connection=cls_cfg.skip_connection,
                 dropout=cls_cfg.dropout,
                 num_attention_heads=cls_cfg.num_attention_heads,
+                use_pair_representation=use_classification_pairs,
+                pair_dim=int(classification_pair_dim) if use_classification_pairs else None,
+                pair_attention_config={
+                    **{key: pet_config[key] for key in (
+                        "talking_head", "layer_scale", "layer_scale_init", "drop_probability", "norm_type",
+                    ) if key in pet_config},
+                    **cls_cfg.get("pair_attention", {}),
+                } if use_classification_pairs else None,
             )
         # [4] Regression Head
         if self.include_regression:
@@ -298,6 +366,27 @@ class EveNetModel(nn.Module):
             self.neutrino_position_encode = self.network_cfg.TruthGeneration.neutrino_position_encode
 
         # [7] Segmentation Head
+        refinement_cfg = self.network_cfg.get("Refinement", {})
+        self.refinement_enabled = bool(refinement_cfg.get("enabled", False))
+        self.max_recycles = refinement_cfg.get("max_recycles", 2)
+        if self.refinement_enabled:
+            if type(self.max_recycles) is not int or self.max_recycles < 0:
+                raise ValueError("Refinement.max_recycles must be a non-negative integer")
+            if not self.include_segmentation:
+                raise ValueError("Refinement requires Training.Components.Segmentation.include=true")
+        use_segmentation_pairs = bool(self.network_cfg.get("Segmentation", {}).get(
+            "use_pair_representation", self.refinement_enabled
+        ))
+        if self.refinement_enabled and not use_segmentation_pairs:
+            raise ValueError("Refinement requires Segmentation.use_pair_representation=true")
+        if self.include_segmentation and use_segmentation_pairs and (
+            not self.enable_pair_creator or pet_config.get("attention_bias_type") != "IterativeUpdate"
+        ):
+            raise ValueError(
+                "Segmentation.use_pair_representation requires PairCreator and "
+                "PET.attention_bias_type='IterativeUpdate'"
+            )
+        segmentation_pair_dim = pet_config.get("pair_dim") or pet_config.hidden_dim
         if self.include_segmentation:
             self.Segmentation = SegmentationHead(
                 projection_dim=self.network_cfg.Segmentation.projection_dim,
@@ -311,6 +400,19 @@ class EveNetModel(nn.Module):
                 return_intermediate=self.network_cfg.Segmentation.return_intermediate,
                 norm_before=self.network_cfg.Segmentation.norm_before,
                 encode_event_token=self.network_cfg.Segmentation.encode_event_token,
+                use_pair_representation=use_segmentation_pairs,
+                pair_dim=segmentation_pair_dim if use_segmentation_pairs else None,
+                pair_attention_config={
+                    **{key: pet_config[key] for key in (
+                        "talking_head", "layer_scale", "layer_scale_init", "drop_probability", "norm_type",
+                    ) if key in pet_config},
+                    **self.network_cfg.Segmentation.get("pair_attention", {}),
+                } if use_segmentation_pairs else None,
+            )
+        if self.refinement_enabled:
+            # PET owns the feedback parameters so the existing body optimizer includes them.
+            self.PET.segmentation_feedback = SegmentationPairHypothesis(
+                len(self.event_info.segmentation_indices) + 1, segmentation_pair_dim
             )
 
         self.schedule_flags = [
@@ -324,13 +426,41 @@ class EveNetModel(nn.Module):
             return x
         return self.InvisibleInputProjector(x=x, mask=mask)
 
+    def create_pair_representation(
+            self,
+            x: Tensor,
+            mask: Tensor,
+            normalized: bool = False,
+            output_size: Optional[int] = None,
+    ) -> tuple[Optional[Tensor], Optional[Tensor]]:
+        """Create physical pair features, optionally padding to a longer sequence."""
+        if not self.enable_pair_creator:
+            return None, None
+
+        pair_source = x
+        if normalized:
+            pair_source = self.sequential_normalizer.denormalize(
+                x=x.clone(),
+                mask=mask,
+            )
+
+        pair_features, pair_mask = self.PairCreator(
+            x=pair_source,
+            mask=mask,
+            output_size=output_size,
+        )
+
+        return pair_features, pair_mask
+
     def forward(
             self, x: Dict[str, Tensor], time: Tensor,
             progressive_params: dict = None,
-            schedules: list[tuple[str, bool]] = None
+            schedules: list[tuple[str, bool]] = None,
+            return_pair_states: bool = False,
+            num_recycles: Optional[int] = None,
     ) -> dict[str, dict[Any, Any] | Any]:
         """
-
+        🧋This is the core forward function of the model. Only modulized network is included.
         :param schedules:
         :param time:
         :param progressive_params:
@@ -370,7 +500,8 @@ class EveNetModel(nn.Module):
 
         _, alpha, _ = get_logsnr_alpha_sigma(time)
 
-        input_point_cloud = x['x']
+        raw_input_point_cloud = x['x']
+        input_point_cloud = raw_input_point_cloud.clone()
         input_point_cloud_mask = x['x_mask'].unsqueeze(-1)
         global_conditions = x['conditions'].unsqueeze(1)  # (batch_size, 1, num_conditions)
         global_conditions_mask = x['conditions_mask'].unsqueeze(-1)  # (batch_size, 1, 1)
@@ -459,6 +590,9 @@ class EveNetModel(nn.Module):
             }
 
         outputs = dict()
+        pair_representations = dict()
+        refinement_steps = {}
+        refinement_depth = None
         if schedules is None:
             schedules = self.schedule_flags
 
@@ -526,6 +660,35 @@ class EveNetModel(nn.Module):
                 ).float()
                 global_feature_mask = torch.ones_like(global_conditions).float()
 
+            #########################
+            ## Pair Representation ##
+            #########################
+
+            pair_features = None
+            pair_mask = None
+            if self.enable_pair_creator:
+                if schedule_name == "generation":
+                    pair_source = full_input_point_cloud
+                    pair_source_mask = full_input_point_cloud_mask
+                    pair_source_is_normalized = True
+                else:
+                    # Deterministic and neutrino schedules use clean visible objects.
+                    # Neutrino projector outputs are not physical four-vectors.
+                    pair_source = raw_input_point_cloud
+                    pair_source_mask = input_point_cloud_mask
+                    pair_source_is_normalized = False
+
+                pair_features, pair_mask = self.create_pair_representation(
+                    x=pair_source,
+                    mask=pair_source_mask,
+                    normalized=pair_source_is_normalized,
+                    output_size=full_input_point_cloud.shape[1],
+                )
+                pair_representations[schedule_name] = {
+                    "raw": pair_features,
+                    "mask": pair_mask,
+                }
+
             #############################
             ## Central embedding (PET) ##
             #############################
@@ -535,26 +698,68 @@ class EveNetModel(nn.Module):
                 mask=global_conditions_mask
             )
 
-            local_points = full_input_point_cloud[..., self.local_feature_indices]
-            full_input_point_cloud = self.PET(
+            if schedule_name == "generation":
+                local_point_source = self.sequential_normalizer.denormalize(
+                    x=full_input_point_cloud.clone(),
+                    mask=full_input_point_cloud_mask,
+                )
+            else:
+                local_point_padding = (
+                    full_input_point_cloud.shape[1] - raw_input_point_cloud.shape[1]
+                )
+                local_point_source = F.pad(
+                    raw_input_point_cloud,
+                    (0, 0, 0, local_point_padding),
+                )
+            local_points = local_point_source[..., self.local_feature_indices]
+            local_mask = full_input_point_cloud_mask
+            if schedule_name == "neutrino_generation":
+                local_mask = torch.cat([
+                    input_point_cloud_mask,
+                    torch.zeros_like(invisible_point_cloud_mask),
+                ], dim=1)
+            pet_inputs = dict(
                 input_features=full_input_point_cloud,
                 input_points=local_points,
                 mask=full_input_point_cloud_mask,
+                pair_representation=pair_features,
+                pair_mask=pair_mask,
                 attn_mask=full_attn_mask,
                 time=full_time,
-                time_masking=time_masking
+                time_masking=time_masking,
+                local_mask=local_mask,
+                return_pair_states=return_pair_states,
             )
+            refined = None
+            if self.refinement_enabled and schedule_name == "deterministic":
+                refinement_depth = self.max_recycles if num_recycles is None else num_recycles
+                if type(refinement_depth) is not int or not 0 <= refinement_depth <= self.max_recycles:
+                    raise ValueError("num_recycles must be between zero and Refinement.max_recycles")
+                if self.training and num_recycles is None:
+                    refinement_depth = sample_recycles(self.max_recycles, full_input_point_cloud.device)
+                refined, refinement_steps = self._refine(
+                    pet_inputs, full_global_conditions, global_conditions_mask, refinement_depth,
+                )
+                full_input_point_cloud, pair_output, pair_input = refined["pet"]
+            else:
+                full_input_point_cloud, pair_output, pair_input = self.PET(**pet_inputs)
+            if self.enable_pair_creator:
+                pair_representations[schedule_name]["p0"] = pair_input
+                pair_representations[schedule_name]["pl"] = pair_output
 
             if schedule_name == "deterministic" or schedule_name == "generation":
                 ######################################
                 ## Embedding for deterministic task ##
                 ######################################
-                embeddings, embedded_global_conditions, event_token = self.ObjectEncoder(
-                    encoded_vectors=full_input_point_cloud,
-                    mask=full_input_point_cloud_mask,
-                    condition_vectors=full_global_conditions,
-                    condition_mask=global_conditions_mask
-                )
+                if refined is None:
+                    embeddings, embedded_global_conditions, event_token = self.ObjectEncoder(
+                        encoded_vectors=full_input_point_cloud,
+                        mask=full_input_point_cloud_mask,
+                        condition_vectors=full_global_conditions,
+                        condition_mask=global_conditions_mask
+                    )
+                else:
+                    embeddings, embedded_global_conditions, event_token = refined["objects"]
 
                 ########################################
                 ## Output Head for deterministic task ##
@@ -578,10 +783,12 @@ class EveNetModel(nn.Module):
 
                 segmentation_out = {}
                 if self.include_segmentation:
-                    segmentation_out = self.Segmentation(
+                    segmentation_out = refined["segmentation"] if refined is not None else self.Segmentation(
                         memory = embeddings,
                         memory_mask = full_input_point_cloud_mask,
-                        event_token = event_token
+                        event_token = event_token,
+                        pair_state=pair_output,
+                        pair_mask=pair_mask,
                     )
 
                     if segmentation_out.get("event-token", None) is not None:
@@ -593,7 +800,9 @@ class EveNetModel(nn.Module):
                     classifications = self.Classification(
                         x = embeddings,
                         x_mask = full_input_point_cloud_mask,
-                        event_token=event_token
+                        event_token=event_token,
+                        pair_state=pair_output,
+                        pair_mask=pair_mask,
                     )
 
                 # Regression head
@@ -649,7 +858,7 @@ class EveNetModel(nn.Module):
                     "mask": invisible_point_cloud_mask.contiguous()
                 }
 
-        return {
+        result = {
             "classification": outputs.get("deterministic", {}).get("classification", None),
             "regression": outputs.get("deterministic", {}).get("regression", None),
             "assignments": outputs.get("deterministic", {}).get("assignments", None),
@@ -657,6 +866,7 @@ class EveNetModel(nn.Module):
             "classification-noised": outputs.get("generation", {}).get("classification", None),
             "regression-noised": outputs.get("generation", {}).get("regression", None),
             "generations": generations,
+            "pair_representations": pair_representations,
             "segmentation-cls": outputs.get("deterministic", {}).get("segmentation-out", {}).get("pred_logits", None),
             # "full_input_point_cloud": full_input_point_cloud,
             # "full_global_conditions": full_global_conditions,
@@ -664,6 +874,34 @@ class EveNetModel(nn.Module):
             "segmentation-mask": outputs.get("deterministic", {}).get("segmentation-out", {}).get("pred_masks", None),
             "segmentation-aux": outputs.get("deterministic", {}).get("segmentation-out", {}).get("aux_outputs", None)
         }
+        if self.refinement_enabled:
+            result["refinement_steps"] = refinement_steps
+            result["refinement_depth"] = refinement_depth
+        return result
+
+    def _refine(self, pet_inputs, global_conditions, global_mask, num_recycles):
+        """Recycle predictions; only the last pass participates in backpropagation."""
+        previous = None
+        steps = {}
+        grad_enabled = torch.is_grad_enabled()
+        for depth in range(num_recycles + 1):
+            with torch.set_grad_enabled(grad_enabled and depth == num_recycles):
+                hypothesis = self.PET.segmentation_feedback(previous, pet_inputs["pair_mask"])
+                pet = self.PET(**pet_inputs, pair_hypothesis=hypothesis)
+                objects = self.ObjectEncoder(
+                    encoded_vectors=pet[0], mask=pet_inputs["mask"],
+                    condition_vectors=global_conditions, condition_mask=global_mask,
+                )
+                segmentation = self.Segmentation(
+                    memory=objects[0], memory_mask=pet_inputs["mask"],
+                    event_token=objects[2], pair_state=pet[1], pair_mask=pet_inputs["pair_mask"],
+                )
+            previous = {
+                key: segmentation[key].detach() for key in ("pred_logits", "pred_masks")
+            }
+            if not self.training:
+                steps[f"iteration_{depth}"] = previous
+        return {"pet": pet, "objects": objects, "segmentation": segmentation}, steps
 
     def predict_diffusion_vector(
             self, noise_x: Tensor, cond_x: Dict[str, Tensor], time: Tensor, mode: str,
@@ -722,11 +960,21 @@ class EveNetModel(nn.Module):
             noise_x_mask[..., self.generation_pc_indices] = 1.0
             noise_x = noise_x * noise_x_mask
 
-            local_points = noise_x[..., self.local_feature_indices]
-            input_point_cloud = self.PET(
+            pair_features, pair_mask = self.create_pair_representation(
+                x=noise_x,
+                mask=noise_mask,
+                normalized=True,
+            )
+            local_points = self.sequential_normalizer.denormalize(
+                x=noise_x.clone(),
+                mask=noise_mask,
+            )[..., self.local_feature_indices]
+            input_point_cloud, _, _ = self.PET(
                 input_features=noise_x,
                 input_points=local_points,
                 mask=noise_mask,
+                pair_representation=pair_features,
+                pair_mask=pair_mask,
                 time=time
             )
             pred_point_cloud_vector = self.ReconGeneration(
@@ -746,7 +994,8 @@ class EveNetModel(nn.Module):
             class_label = cond_x['classification'].unsqueeze(-1) if 'classification' in cond_x else torch.zeros_like(
                 cond_x['conditions_mask']).long()  # (batch_size, 1)
             # num_point_cloud = cond_x['num_sequential_vectors'].unsqueeze(-1)  # (batch_size, 1)
-            input_point_cloud = cond_x['x']
+            raw_input_point_cloud = cond_x['x']
+            input_point_cloud = raw_input_point_cloud.clone()
             input_point_cloud_mask = cond_x['x_mask'].unsqueeze(-1)
 
             input_point_cloud = self.sequential_normalizer(
@@ -793,14 +1042,29 @@ class EveNetModel(nn.Module):
                 mask=global_conditions_mask
             )
 
-            local_points = full_input_point_cloud[..., self.local_feature_indices]
-            full_input_point_cloud = self.PET(
+            pair_features, pair_mask = self.create_pair_representation(
+                x=raw_input_point_cloud,
+                mask=input_point_cloud_mask,
+                normalized=False,
+                output_size=full_input_point_cloud.shape[1],
+            )
+            local_points = F.pad(
+                raw_input_point_cloud,
+                (0, 0, 0, full_input_point_cloud.shape[1] - raw_input_point_cloud.shape[1]),
+            )[..., self.local_feature_indices]
+            full_input_point_cloud, _, _ = self.PET(
                 input_features=full_input_point_cloud,
                 input_points=local_points,
                 mask=full_input_point_cloud_mask,
+                pair_representation=pair_features,
+                pair_mask=pair_mask,
                 attn_mask=full_attn_mask,
                 time=full_time,
-                time_masking=time_masking
+                time_masking=time_masking,
+                local_mask=torch.cat([
+                    input_point_cloud_mask,
+                    torch.zeros_like(invisible_point_cloud_mask),
+                ], dim=1),
             )
 
             pred_point_cloud_vector = self.TruthGeneration(
@@ -822,10 +1086,19 @@ class EveNetModel(nn.Module):
     def shared_step(
             self, batch: Dict[str, Tensor], batch_size,
             train_parameters: Union[dict, None],
-            schedules: Union[list[tuple[str, bool]], None] = None
+            schedules: Union[list[tuple[str, bool]], None] = None,
+            return_pair_states: bool = False,
+            num_recycles: Optional[int] = None,
     ) -> dict:
         time = torch.rand((batch_size,), device=batch['x'].device, dtype=batch['x'].dtype)
-        output = self.forward(batch, time, progressive_params=train_parameters, schedules=schedules)
+        output = self.forward(
+            batch,
+            time,
+            progressive_params=train_parameters,
+            schedules=schedules,
+            return_pair_states=return_pair_states,
+            num_recycles=num_recycles,
+        )
         return output
 
     def freeze_module(self, logical_name: str, cfg: dict):
