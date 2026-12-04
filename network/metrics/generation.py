@@ -35,6 +35,12 @@ class GenerationMetrics:
     compared with true neutrino k): Pearson correlation and residual
     bias/resolution of ``generated - truth`` per feature and class.
 
+    Masked point-cloud generation (only when the current stage trains with
+    ``noise_prob < 1``): a random fraction ``noise_prob`` of the objects is
+    hidden and generated given the visible ones; the hidden objects are paired
+    with their true objects (JSD, W1, Pearson, bias, resolution), and the event
+    summaries of visible + generated objects enter the FPD.
+
     Joint: Fréchet physics distance (FPD) per class (and ``all``) between truth and
     generated events, on (px, py, pz) of all neutrino slots, and, for the
     point cloud, on permutation-invariant event summaries (HT, leading pT,
@@ -106,7 +112,8 @@ class GenerationMetrics:
             num_steps_point_cloud=40,
             num_steps_neutrino=40,
             eta=1.0,
-            schedules: Union[None, dict] = None
+            schedules: Union[None, dict] = None,
+            progressive_params: Union[None, dict] = None,
     ):
         model.eval()
 
@@ -204,6 +211,52 @@ class GenerationMetrics:
                     truth_distribution[f"point cloud-{self.sequential_feature_names[i]}"] = input_set['x'][..., i]
 
 
+        noise_prob = float((progressive_params or {}).get("noise_prob", 1.0))
+        if self.point_cloud_generation and do_recon and noise_prob < 1.0:
+            ######################################################
+            ##  Step 2b: Masked generation (noise_prob < 1)     ##
+            ######################################################
+            # Hide objects with the training probability, generate only those
+            # given the visible ones, and compare each with its true object.
+            x_mask = input_set["x_mask"].unsqueeze(-1).float()  # (B, L, 1)
+            hidden = (torch.rand_like(x_mask) < noise_prob).float() * x_mask
+            attn_mask = None
+            if float((progressive_params or {}).get("reco_attn_mask", 0.0)) > 0.5:
+                is_noise_padding_query = hidden.squeeze(-1).bool() | ~x_mask.squeeze(-1).bool()
+                attn_mask = (~is_noise_padding_query[:, :, None]) & is_noise_padding_query[:, None, :]
+            known_x = model.sequential_normalizer(x=input_set["x"], mask=x_mask)
+
+            generated_masked = self.sampler.sample(
+                data_shape=input_set["x"].shape,
+                pred_fn=partial(
+                    model.predict_diffusion_vector,
+                    mode="event",
+                    cond_x=input_set,
+                    noise_mask=x_mask,
+                    known_x=known_x,
+                    hidden_mask=hidden,
+                    attn_mask=attn_mask,
+                ),
+                normalize_fn=model.sequential_normalizer,
+                eta=eta,
+                num_steps=num_steps_point_cloud,
+                noise_mask=x_mask,
+                use_tqdm=False,
+                process_name="MaskedPointCloud",
+            )
+            hidden_objects = hidden.squeeze(-1).bool()
+            for i in self.target_event_index:
+                name = f"masked-{self.sequential_feature_names[i]}"
+                masking[name] = hidden_objects
+                predict_distribution[name] = generated_masked[..., i]
+                truth_distribution[name] = input_set["x"][..., i]
+            if self.event_summaries.available:
+                # Whole event: visible objects as measured, hidden ones generated.
+                combined = torch.where(hidden.bool(), generated_masked, input_set["x"])
+                vector_sets["masked"] = (
+                    self.event_summaries, combined, input_set["x"], input_set["x_mask"],
+                )
+
         if self.neutrino_generation and do_truth:
             #####################################
             ## Generate invisible point cloud  ##
@@ -246,9 +299,9 @@ class GenerationMetrics:
         process_id = process_id.flatten().detach().cpu().numpy()
 
         for distribution_name, distribution in predict_distribution.items():
-            hist_bins = self.special_bins.get(distribution_name, self.bins)
+            hist_bins, _ = self._bins_for(distribution_name)
             num_bins = len(hist_bins) - 1
-            paired = distribution_name.startswith("neutrino-")
+            paired = distribution_name.startswith(PAIRED_PREFIXES)
 
             if distribution_name not in self.histogram:
                 for store in (self.histogram, self.truth_histogram):
@@ -423,6 +476,8 @@ class GenerationMetrics:
         return fig
 
     def _bins_for(self, name):
+        if name.startswith("masked-"):  # same binning as the fully generated point cloud
+            name = "point cloud-" + name[len("masked-"):]
         if name in self.special_bins:
             return self.special_bins[name], self.special_bins_centers[name]
         return self.bins, self.bin_centers
@@ -498,8 +553,11 @@ class GenerationMetrics:
 _CATEGORIES = {
     "neutrino-": "generation-invisible",
     "point cloud-": "generation-event",
+    "masked-": "generation-masked",
     "global-": "generation-global",
 }
+# Generated and true values correspond one-to-one (event-level metrics apply).
+PAIRED_PREFIXES = ("neutrino-", "masked-")
 
 
 def _split_name(name: str) -> tuple[str, str]:
@@ -529,6 +587,7 @@ def shared_step(
         event_weight: torch.Tensor = None,
         schedules: Union[None, dict] = None,
         debug_nonfinite: bool = True,
+        progressive_params: Union[None, dict] = None,
 ):
     generation_loss = dict()
 
@@ -607,6 +666,7 @@ def shared_step(
             num_steps_point_cloud=num_steps_point_cloud,
             num_steps_neutrino=num_steps_neutrino,
             schedules=schedules,
+            progressive_params=progressive_params,
         )
 
     loss = (global_gen_loss * global_loss_scale + recon_gen_loss * event_loss_scale + truth_gen_loss * invisible_loss_scale) / len(

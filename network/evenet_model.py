@@ -905,11 +905,22 @@ class EveNetModel(nn.Module):
 
     def predict_diffusion_vector(
             self, noise_x: Tensor, cond_x: Dict[str, Tensor], time: Tensor, mode: str,
-            noise_mask: Optional[Tensor] = None
+            noise_mask: Optional[Tensor] = None,
+            known_x: Optional[Tensor] = None,
+            hidden_mask: Optional[Tensor] = None,
+            attn_mask: Optional[Tensor] = None,
     ) -> Any | None:
 
         """
-        Predict the number of point clouds in the batch.
+        Predict the diffusion vector (v) for one sampling step.
+
+        mode="event" generates the point cloud. By default every object is
+        generated (``noise_prob = 1`` in training). For masked generation
+        (``noise_prob < 1``) pass ``known_x``, the *normalized* clean point
+        cloud, and ``hidden_mask`` (B, L, 1): visible objects are kept clean
+        with diffusion time masked out, exactly as in the training forward
+        pass, and only hidden objects take the sampler's state. ``attn_mask``
+        mirrors training with ``reco_attn_mask`` on.
         """
 
         if mode == "global":
@@ -943,8 +954,10 @@ class EveNetModel(nn.Module):
             global_feature_mask = torch.zeros_like(global_conditions).float()
             global_feature_mask[..., self.generation_pc_condition_indices] = 1.0
 
+            # Normalize first, then drop the unused conditions, as in forward().
+            # (Masking the raw values first turned them into -mean/std.)
             global_conditions = self.global_normalizer(
-                x=global_conditions * global_feature_mask,
+                x=global_conditions,
                 mask=global_conditions_mask
             )
             num_point_cloud = self.num_point_cloud_normalizer(
@@ -952,13 +965,21 @@ class EveNetModel(nn.Module):
                 mask=None
             )
             global_conditions = self.GlobalEmbedding(
-                x=global_conditions,
+                x=global_conditions * global_feature_mask,
                 mask=global_conditions_mask
             )
 
             noise_x_mask = torch.zeros_like(noise_x)
             noise_x_mask[..., self.generation_pc_indices] = 1.0
             noise_x = noise_x * noise_x_mask
+
+            time_masking = None
+            if known_x is not None:
+                if hidden_mask is None:
+                    raise ValueError("known_x needs hidden_mask")
+                hidden_mask = hidden_mask * noise_mask
+                noise_x = known_x * (1.0 - hidden_mask) + noise_x * hidden_mask
+                time_masking = hidden_mask
 
             pair_features, pair_mask = self.create_pair_representation(
                 x=noise_x,
@@ -975,7 +996,9 @@ class EveNetModel(nn.Module):
                 mask=noise_mask,
                 pair_representation=pair_features,
                 pair_mask=pair_mask,
-                time=time
+                attn_mask=attn_mask,
+                time=time,
+                time_masking=time_masking,
             )
             pred_point_cloud_vector = self.ReconGeneration(
                 x=input_point_cloud,
@@ -984,7 +1007,9 @@ class EveNetModel(nn.Module):
                 global_cond_mask=global_conditions_mask,
                 num_x=num_point_cloud,
                 time=time,
-                label=class_label
+                label=class_label,
+                attn_mask=attn_mask,
+                time_masking=time_masking,
             )
             return pred_point_cloud_vector * noise_x_mask
 
