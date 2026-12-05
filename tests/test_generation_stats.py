@@ -3,6 +3,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import numpy as np
+import torch
 
 from evenet.network.metrics.generation import GenerationMetrics
 from evenet.network.metrics.generation_stats import (
@@ -10,6 +11,7 @@ from evenet.network.metrics.generation_stats import (
     GaussianMoments,
     NeutrinoVectorizer,
     ResidualStats,
+    TargetVectorizer,
     wasserstein1_from_histograms,
 )
 
@@ -90,3 +92,69 @@ def test_summary_from_accumulated_neutrinos():
     assert abs(summary["generation-invisible/pearson/eta-a"] - 1.0) < 1e-9
     assert summary["generation-invisible/bias/eta-a"] == 1.0
     assert not any(key.endswith("-b") for key in summary)
+
+
+def test_target_vectorizer_raw_fallback():
+    """Targets that are not pt/eta/phi: raw features, angles as (cos, sin)."""
+    vectorize = TargetVectorizer(["log_mass", "cos_theta", "delta_phi"])
+    assert vectorize.mode == "raw"
+    features = np.array([[[1.0, 0.5, np.pi / 2], [9.0, 9.0, 9.0]]])
+    np.testing.assert_allclose(
+        vectorize(features, np.array([[1, 0]])),
+        [[1.0, 0.5, 0.0, 1.0, 0, 0, 0, 0]], atol=1e-12,
+    )
+    assert TargetVectorizer(["log_pt", "eta", "phi"]).mode == "momentum"
+
+
+class _Identity:
+    def denormalize(self, x, mask=None, remove_padding=False, **_):
+        return x
+
+
+class _StubModel(torch.nn.Module):
+    """Predicts v = 0, so DDIM with eta=0 returns a scaled copy of the noise."""
+
+    invisible_normalizer = _Identity()
+
+    def predict_diffusion_vector(self, noise_x, cond_x, time, mode, noise_mask=None, **_):
+        return torch.zeros_like(noise_x)
+
+
+def _metrics(slot_metrics):
+    return GenerationMetrics(
+        device="cpu", class_names=["a", "b"],
+        sequential_feature_names=["log_pt", "eta", "phi"],
+        invisible_feature_names=["log_mass", "delta_phi"],
+        target_global_names=[], target_global_index=[], target_event_index=[],
+        neutrino_generation=True, invisible_slot_metrics=slot_metrics,
+    )
+
+
+def test_per_slot_metrics_end_to_end():
+    torch.manual_seed(0)
+    batch = {
+        "x_invisible": torch.randn(64, 2, 2),
+        "x_invisible_mask": torch.ones(64, 2, dtype=torch.bool),
+        "classification": torch.randint(0, 2, (64,)),
+        "conditions_mask": torch.ones(64, 1),
+    }
+    for mode, expected in (("pooled", {"delta_phi-a"}), ("per_slot", {"delta_phi_slot0-a", "delta_phi_slot1-a"}),
+                           ("both", {"delta_phi-a", "delta_phi_slot0-a", "delta_phi_slot1-a"})):
+        metrics = _metrics(mode)
+        metrics.update(model=_StubModel(), input_set=batch, num_steps_neutrino=4, eta=0.0,
+                       schedules={"neutrino_generation": True})
+        summary = metrics.summary()
+        tags = {key.split("/")[-1] for key in summary if key.startswith("generation-invisible/resolution/")}
+        assert expected <= tags and all(tag.split("-")[0].startswith(("log_mass", "delta_phi")) for tag in tags), (mode, tags)
+        assert not ({"delta_phi-a"} - expected) & tags, (mode, tags)
+        assert "generation-invisible/fpd/all" in summary
+        # delta_phi is an angle: residuals wrapped to [-pi, pi]
+        assert summary[f"generation-invisible/resolution/{sorted(expected)[0]}"] <= np.pi
+
+
+def test_rejects_unknown_slot_mode():
+    try:
+        _metrics("slots")
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError")

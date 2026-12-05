@@ -11,7 +11,8 @@ the cost on many GPUs is one small collective per quantity:
 ``ResidualStats``
     Event-level (paired) quality: mean and spread of ``generated - truth``.
     Only meaningful when generated and true objects correspond one-to-one
-    (neutrino generation, or masked generation of known objects).
+    (supervised generation of target slots, or masked generation of known
+    objects).
 
 ``GaussianMoments`` / ``frechet_distance``
     Population-level joint quality: the Fréchet distance between Gaussians
@@ -22,6 +23,7 @@ the cost on many GPUs is one small collective per quantity:
 
 from __future__ import annotations
 
+import warnings
 from typing import Optional, Sequence
 
 import numpy as np
@@ -159,10 +161,14 @@ def _mean_cov(entry) -> tuple[np.ndarray, np.ndarray]:
 
 def frechet_distance(mean1, cov1, mean2, cov2, eps: float = 1e-6) -> float:
     diff = mean1 - mean2
-    covmean = linalg.sqrtm(cov1 @ cov2)
-    if not np.isfinite(covmean).all():
-        offset = np.eye(cov1.shape[0]) * eps
-        covmean = linalg.sqrtm((cov1 + offset) @ (cov2 + offset))
+    with warnings.catch_warnings():
+        # Nearly singular covariances (a quasi-constant target) are expected;
+        # regularize instead of warning every epoch.
+        warnings.simplefilter("ignore", linalg.LinAlgWarning)
+        covmean = linalg.sqrtm(cov1 @ cov2)
+        if not np.isfinite(covmean).all():
+            offset = np.eye(cov1.shape[0]) * eps
+            covmean = linalg.sqrtm((cov1 + offset) @ (cov2 + offset))
     covmean = np.real(covmean)
     value = float(diff @ diff + np.trace(cov1) + np.trace(cov2) - 2.0 * np.trace(covmean))
     return max(value, 0.0)  # tiny negative values are round-off
@@ -186,23 +192,45 @@ def _linear(values: np.ndarray, is_log: bool) -> np.ndarray:
     return np.expm1(values) if is_log else values
 
 
-class NeutrinoVectorizer:
-    """Per event: (px, py, pz) of every neutrino slot; empty slots are zero."""
+def is_angle(feature_name: str) -> bool:
+    """Periodic features (wrapped residuals, cos/sin in the FPD vector)."""
+    return feature_name == "phi" or feature_name.endswith("_phi")
+
+
+class TargetVectorizer:
+    """Per event, a fixed-length vector of all supervised-generation slots.
+
+    ``momentum``: when the targets have pt, eta and phi (e.g. neutrinos),
+    (px, py, pz) per slot. ``raw`` otherwise: every feature as stored, with
+    angles as (cos, sin). Empty slots are zero (and dropped by the FPD when
+    constant). The FPD standardizes each dimension, so units do not matter.
+    """
 
     def __init__(self, feature_names: Sequence[str]) -> None:
+        self.feature_names = list(feature_names)
         self.pt, self.pt_log = _feature_index(feature_names, "pt")
         self.eta, _ = _feature_index(feature_names, "eta")
         self.phi, _ = _feature_index(feature_names, "phi")
-        self.available = None not in (self.pt, self.eta, self.phi)
+        self.mode = "momentum" if None not in (self.pt, self.eta, self.phi) else "raw"
+        self.available = bool(self.feature_names)
 
     def __call__(self, features: np.ndarray, mask: np.ndarray) -> np.ndarray:
-        """features: (B, N, F), mask: (B, N) -> (B, 3N)."""
-        pt = _linear(features[..., self.pt], self.pt_log)
-        eta = np.clip(features[..., self.eta], -10, 10)
-        phi = features[..., self.phi]
-        momentum = np.stack([pt * np.cos(phi), pt * np.sin(phi), pt * np.sinh(eta)], axis=-1)
-        momentum = momentum * mask[..., None]
-        return momentum.reshape(momentum.shape[0], -1)
+        """features: (B, N, F), mask: (B, N) -> (B, N * D)."""
+        if self.mode == "momentum":
+            pt = _linear(features[..., self.pt], self.pt_log)
+            eta = np.clip(features[..., self.eta], -10, 10)
+            phi = features[..., self.phi]
+            columns = [pt * np.cos(phi), pt * np.sin(phi), pt * np.sinh(eta)]
+        else:
+            columns = []
+            for index, name in enumerate(self.feature_names):
+                values = features[..., index]
+                columns += [np.cos(values), np.sin(values)] if is_angle(name) else [values]
+        vectors = np.stack(columns, axis=-1) * mask[..., None]
+        return vectors.reshape(vectors.shape[0], -1)
+
+
+NeutrinoVectorizer = TargetVectorizer  # backwards-compatible name
 
 
 class EventSummaryVectorizer:

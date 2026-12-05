@@ -11,11 +11,13 @@ from evenet.network.loss.generation import loss as gen_loss
 from evenet.utilities.debug_tool import time_decorator
 from typing import Dict
 import copy
+import re
 from scipy.spatial.distance import jensenshannon
 from evenet.network.metrics.generation_stats import (
     EventSummaryVectorizer,
     GaussianMoments,
-    NeutrinoVectorizer,
+    TargetVectorizer,
+    is_angle,
     ResidualStats,
     wasserstein1_from_histograms,
 )
@@ -31,9 +33,11 @@ class GenerationMetrics:
     Jensen-Shannon divergence and the 1-D Wasserstein distance (W1, in the
     stored feature units, e.g. log1p(pt)) are computed per class.
 
-    Event level, neutrino generation only (generated neutrino slot k is
-    compared with true neutrino k): Pearson correlation and residual
-    bias/resolution of ``generated - truth`` per feature and class.
+    Event level, supervised ("neutrino"/invisible) generation only (generated
+    slot k is compared with true slot k): Pearson correlation and residual
+    bias/resolution of ``generated - truth`` per feature and class, pooled
+    over slots or per slot (``invisible_slot_metrics``). The targets need not
+    be neutrinos: any per-slot quantities defined in event_info work.
 
     Masked point-cloud generation (only when the current stage trains with
     ``noise_prob < 1``): a random fraction ``noise_prob`` of the objects is
@@ -42,7 +46,8 @@ class GenerationMetrics:
     summaries of visible + generated objects enter the FPD.
 
     Joint: Fréchet physics distance (FPD) per class (and ``all``) between truth and
-    generated events, on (px, py, pz) of all neutrino slots, and, for the
+    generated events, on (px, py, pz) of all target slots (or their
+    standardized raw features when they are not pt/eta/phi), and, for the
     point cloud, on permutation-invariant event summaries (HT, leading pT,
     total mass, ...), since a fully generated object has no true partner.
     """
@@ -57,7 +62,8 @@ class GenerationMetrics:
             point_cloud_generation=False,
             neutrino_generation=False,
             use_generation_result=False,
-            special_bin_configs: dict[str, list] = None
+            special_bin_configs: dict[str, list] = None,
+            invisible_slot_metrics: str = "pooled",
     ):
 
         self.sampler = DDIMSampler(device)
@@ -93,7 +99,13 @@ class GenerationMetrics:
 
         self.residuals = ResidualStats()
         self.moments = GaussianMoments()
-        self.neutrino_vectors = NeutrinoVectorizer(invisible_feature_names)
+        if invisible_slot_metrics not in ("pooled", "per_slot", "both"):
+            raise ValueError("invisible_slot_metrics must be pooled, per_slot or both")
+        # pooled: one entry per feature over all target slots (identical slots,
+        # e.g. neutrinos); per_slot: one entry per slot and feature
+        # (<feature>_slot<k>), for slots that mean different things.
+        self.invisible_slot_metrics = invisible_slot_metrics
+        self.neutrino_vectors = TargetVectorizer(invisible_feature_names)
         self.event_summaries = EventSummaryVectorizer(sequential_feature_names, target_event_index)
 
         self.special_bins = dict()
@@ -291,10 +303,19 @@ class GenerationMetrics:
                     input_set["x_invisible_mask"],
                 )
 
+            invisible_mask = input_set["x_invisible_mask"]
             for i in range(data_shape[-1]):
-                masking[f"neutrino-{self.invisible_feature_names[i]}"] = input_set["x_invisible_mask"]
-                predict_distribution[f"neutrino-{self.invisible_feature_names[i]}"] = generated_distribution[..., i]
-                truth_distribution[f"neutrino-{self.invisible_feature_names[i]}"] = input_set['x_invisible'][..., i]
+                feature = self.invisible_feature_names[i]
+                if self.invisible_slot_metrics in ("pooled", "both"):
+                    masking[f"neutrino-{feature}"] = invisible_mask
+                    predict_distribution[f"neutrino-{feature}"] = generated_distribution[..., i]
+                    truth_distribution[f"neutrino-{feature}"] = input_set['x_invisible'][..., i]
+                if self.invisible_slot_metrics in ("per_slot", "both"):
+                    for slot in range(data_shape[1]):
+                        name = f"neutrino-{feature}_slot{slot}"
+                        masking[name] = invisible_mask[:, slot]
+                        predict_distribution[name] = generated_distribution[:, slot, i]
+                        truth_distribution[name] = input_set['x_invisible'][:, slot, i]
 
         process_id = process_id.flatten().detach().cpu().numpy()
 
@@ -351,7 +372,7 @@ class GenerationMetrics:
                 stats['n'] += pred.shape[0]
                 self.residuals.update(
                     f"{distribution_name}|{class_name}", pred, truth,
-                    periodic=distribution_name.endswith("-phi"),
+                    periodic=is_angle(_split_name(_base_name(distribution_name))[1]),
                 )
 
         for target, (vectorize, generated, truth, mask) in vector_sets.items():
@@ -476,6 +497,7 @@ class GenerationMetrics:
         return fig
 
     def _bins_for(self, name):
+        name = _base_name(name)  # per-slot entries use the feature's bins
         if name.startswith("masked-"):  # same binning as the fully generated point cloud
             name = "point cloud-" + name[len("masked-"):]
         if name in self.special_bins:
@@ -558,6 +580,14 @@ _CATEGORIES = {
 }
 # Generated and true values correspond one-to-one (event-level metrics apply).
 PAIRED_PREFIXES = ("neutrino-", "masked-")
+
+
+_SLOT_SUFFIX = re.compile(r"_slot\d+$")
+
+
+def _base_name(name: str) -> str:
+    """``neutrino-eta_slot1`` -> ``neutrino-eta``."""
+    return _SLOT_SUFFIX.sub("", name)
 
 
 def _split_name(name: str) -> tuple[str, str]:
