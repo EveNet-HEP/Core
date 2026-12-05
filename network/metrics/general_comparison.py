@@ -32,7 +32,8 @@ class GenericMetrics:
         for METRIC, values_dict in new_data.items():
             for label, value in values_dict.items():
                 if isinstance(value, torch.Tensor):
-                    value = value.detach().cpu().numpy()
+                    value = value.detach().cpu()
+                    value = (value.float() if value.is_floating_point() else value).numpy()
                 buffer[METRIC][label].append(value)
 
     def finalize_epoch(self, is_train=False):
