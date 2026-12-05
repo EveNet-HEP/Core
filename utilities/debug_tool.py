@@ -113,7 +113,9 @@ def time_decorator(name=None):
         @wraps(func)
         def timed_fn(*args, **kwargs):
             start = time.time()
-            result = func(*args, **kwargs)
+            # Same label in torch.profiler traces (near-free when not profiling).
+            with torch.autograd.profiler.record_function(key):
+                result = func(*args, **kwargs)
             elapsed = time.time() - start
 
             function_stats[key]["count"] += 1

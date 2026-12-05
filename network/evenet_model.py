@@ -885,7 +885,10 @@ class EveNetModel(nn.Module):
         steps = {}
         grad_enabled = torch.is_grad_enabled()
         for depth in range(num_recycles + 1):
-            with torch.set_grad_enabled(grad_enabled and depth == num_recycles):
+            last = depth == num_recycles
+            # Profiler label (near-free when not profiling).
+            with torch.autograd.profiler.record_function(f"refine/pass{depth}{'_last' if last else '_nograd'}"), \
+                    torch.set_grad_enabled(grad_enabled and last):
                 hypothesis = self.PET.segmentation_feedback(previous, pet_inputs["pair_mask"])
                 pet = self.PET(**pet_inputs, pair_hypothesis=hypothesis)
                 objects = self.ObjectEncoder(
