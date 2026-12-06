@@ -7,7 +7,7 @@ from evenet.network.layers.invisible_input_projector import InvisibleInputProjec
 
 from evenet.network.body.normalizer import Normalizer
 from evenet.network.body.pair_creator import PairCreator
-from evenet.network.body.refinement import SegmentationPairHypothesis, sample_recycles
+from evenet.network.body.refinement import RecycleSampler, SegmentationPairHypothesis
 from evenet.network.body.embedding import GlobalVectorEmbedding, PETBody
 from evenet.network.body.object_encoder import ObjectEncoder
 from evenet.network.heads.classification.classification_head import ClassificationHead, RegressionHead
@@ -374,6 +374,8 @@ class EveNetModel(nn.Module):
                 raise ValueError("Refinement.max_recycles must be a non-negative integer")
             if not self.include_segmentation:
                 raise ValueError("Refinement requires Training.Components.Segmentation.include=true")
+            # Training depth: same on every rank without a per-step collective.
+            self.recycle_sampler = RecycleSampler(self.max_recycles, refinement_cfg.get("seed", None))
         use_segmentation_pairs = bool(self.network_cfg.get("Segmentation", {}).get(
             "use_pair_representation", self.refinement_enabled
         ))
@@ -736,7 +738,7 @@ class EveNetModel(nn.Module):
                 if type(refinement_depth) is not int or not 0 <= refinement_depth <= self.max_recycles:
                     raise ValueError("num_recycles must be between zero and Refinement.max_recycles")
                 if self.training and num_recycles is None:
-                    refinement_depth = sample_recycles(self.max_recycles, full_input_point_cloud.device)
+                    refinement_depth = self.recycle_sampler()
                 refined, refinement_steps = self._refine(
                     pet_inputs, full_global_conditions, global_conditions_mask, refinement_depth,
                 )
