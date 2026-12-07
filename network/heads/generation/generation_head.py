@@ -6,6 +6,7 @@ from torch import Tensor
 from typing import Optional, List
 
 from evenet.network.body.embedding import FourierEmbedding, PointCloudPositionalEmbedding
+from evenet.network.body.pairformer import PairToAttentionBias
 from evenet.network.layers.activation import create_activation
 from evenet.network.layers.linear_block import ResNetDense
 from evenet.network.layers.utils import StochasticDepth
@@ -32,6 +33,8 @@ class EventGenerationHead(nn.Module):
             position_encode: bool = False,
             max_position_length: int = 20,
             num_event_tokens: int = 0,
+            use_pair_representation: bool = False,
+            pair_dim: int | None = None,
     ):
         super().__init__()
         if type(num_event_tokens) is not int or num_event_tokens < 0:
@@ -88,6 +91,12 @@ class EventGenerationHead(nn.Module):
             nn.GELU(),
             nn.Linear(projection_dim, projection_dim),
         ) if num_event_tokens else None
+        self.use_pair_representation = use_pair_representation
+        self.pair_dim = pair_dim
+        if use_pair_representation:
+            if pair_dim is None or pair_dim < 1:
+                raise ValueError("Generation pair_dim must be positive when using pair representations")
+            self.pair_attention_bias = PairToAttentionBias(pair_dim, num_heads)
 
     def forward(self,
                 x,
@@ -100,7 +109,9 @@ class EventGenerationHead(nn.Module):
                 attn_mask=None,
                 time_masking=None,
                 position_encode=False,
-                event_tokens=None):
+                event_tokens=None,
+                pair_state=None,
+                pair_mask=None):
         """
         x: [B, T, D] <- Noised Input
         global_cond: [B, 1, D] <- Global Condition
@@ -110,7 +121,23 @@ class EventGenerationHead(nn.Module):
         time: [B,] <- Time
         label: [B, 1] <- Conditional Label, one-hot in function,
         time_masking: [B, T, 1] <- Mask for time embedding
+        pair_state: [B, T, T, pair_dim] <- Final PET pair states, excluding event tokens
+        pair_mask: [B, T, T] <- Valid latent pairs
         """
+        pair_bias = None
+        if self.use_pair_representation:
+            if pair_state is None or pair_mask is None or x_mask is None:
+                raise ValueError("Generation requires final pair states and object/pair masks")
+            batch, objects, _ = x.shape
+            if pair_state.shape != (batch, objects, objects, self.pair_dim):
+                raise ValueError("Generation pair_state must have shape [B, N, N, pair_dim]")
+            if pair_mask.shape != (batch, objects, objects) or x_mask.shape != (batch, objects, 1):
+                raise ValueError("Generation pair_mask and x_mask must match the input objects")
+            objects_valid = x_mask.squeeze(-1).bool()
+            valid = pair_mask.bool() & objects_valid[:, :, None] & objects_valid[:, None, :]
+            valid = valid & ~torch.eye(objects, dtype=torch.bool, device=x.device)[None]
+            pair_bias = self.pair_attention_bias(pair_state.masked_fill(~valid[..., None], 0), valid)
+
         time_emb = self.time_embedding(time).unsqueeze(1).expand(-1, x.shape[1], -1)  # [B, 1, proj_dim]
         if time_masking is not None:
             time_emb = time_emb * time_masking
@@ -150,7 +177,9 @@ class EventGenerationHead(nn.Module):
 
         for transformer_block in self.gen_transformer_blocks:
             concatenated = cond_token + x
-            out_x, cond_token = transformer_block(concatenated, cond_token, x_mask, attn_mask=attn_mask)
+            out_x, cond_token = transformer_block(
+                concatenated, cond_token, x_mask, attn_mask=attn_mask, attn_bias=pair_bias,
+            )
         x = cond_token + x
         x = F.layer_norm(x, [x.size(-1)])
         x = self.generator(x)
