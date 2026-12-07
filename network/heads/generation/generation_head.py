@@ -11,6 +11,7 @@ from evenet.network.layers.linear_block import ResNetDense
 from evenet.network.layers.utils import StochasticDepth
 from evenet.network.layers.transformer import GeneratorTransformerBlockModule
 from evenet.network.layers.activation import create_residual_connection
+from evenet.network.layers.mask import event_token_read_mask
 
 
 class EventGenerationHead(nn.Module):
@@ -29,9 +30,12 @@ class EventGenerationHead(nn.Module):
             drop_probability: float,
             feature_drop: float,
             position_encode: bool = False,
-            max_position_length: int = 20
+            max_position_length: int = 20,
+            num_event_tokens: int = 0,
     ):
         super().__init__()
+        if type(num_event_tokens) is not int or num_event_tokens < 0:
+            raise ValueError("num_event_tokens must be a non-negative integer")
         self.input_dim = input_dim
         self.projection_dim = projection_dim
         self.num_classes = num_classes
@@ -79,6 +83,11 @@ class EventGenerationHead(nn.Module):
             for _ in range(num_layers)
         ])
         self.generator = nn.Linear(projection_dim, output_dim)
+        self.event_context_projection = nn.Sequential(
+            nn.Linear(num_event_tokens * input_dim, projection_dim),
+            nn.GELU(),
+            nn.Linear(projection_dim, projection_dim),
+        ) if num_event_tokens else None
 
     def forward(self,
                 x,
@@ -90,7 +99,8 @@ class EventGenerationHead(nn.Module):
                 label,
                 attn_mask=None,
                 time_masking=None,
-                position_encode=False):
+                position_encode=False,
+                event_tokens=None):
         """
         x: [B, T, D] <- Noised Input
         global_cond: [B, 1, D] <- Global Condition
@@ -112,6 +122,11 @@ class EventGenerationHead(nn.Module):
             ),
         )  # After MLP, cond_token shape: torch.Size([B, 1, proj_dim])
         x = self.bridge_point_cloud(x) * x_mask
+        if event_tokens is not None:
+            if self.event_context_projection is None:
+                raise ValueError("Event-token readout requires num_event_tokens > 0")
+            event_context = self.event_context_projection(event_tokens.flatten(start_dim=1)).unsqueeze(1)
+            cond_token = cond_token + event_context * event_token_read_mask(x_mask, attn_mask)
 
         if position_encode:
             x = self.position_encoder(

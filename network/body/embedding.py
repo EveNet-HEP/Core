@@ -7,6 +7,7 @@ from torch.nn import Module
 from evenet.network.layers.linear_block import create_linear_block
 from evenet.network.layers.transformer import TransformerBlockModule
 from evenet.network.layers.utils import RandomDrop
+from evenet.network.layers.mask import event_token_read_mask
 import torch
 from evenet.network.body.adapter import Adapter
 from evenet.network.body.pairformer import (
@@ -367,8 +368,12 @@ class PETBody(nn.Module):
             use_object_to_pair: bool = False,
             norm_type: str = "DynamicTanh",
             use_triangle_multiplication: bool = True,
+            num_event_tokens: int = 0,
     ):
         super().__init__()
+        if type(num_event_tokens) is not int or num_event_tokens < 0:
+            raise ValueError("num_event_tokens must be a non-negative integer")
+        self.num_event_tokens = num_event_tokens
         if K < 0:
             raise ValueError(f"K must be non-negative, got {K}.")
         if attention_bias_type not in (None, "SimpleAddition", "IterativeUpdate"):
@@ -470,6 +475,14 @@ class PETBody(nn.Module):
                 for _ in range(num_layers)
             ])
 
+        if self.attention_bias_type == "IterativeUpdate":
+            # Project endpoints separately to avoid a [B, N, N, 2D] time tensor.
+            self.pair_time_embed_linear = nn.Linear(projection_dim, 4 * pair_dim, bias=False)
+            nn.init.zeros_(self.pair_time_embed_linear.weight)
+
+        if self.num_event_tokens:
+            self.event_tokens = nn.Parameter(torch.empty(1, self.num_event_tokens, projection_dim))
+            nn.init.normal_(self.event_tokens, std=0.02)
 
     def forward(self,
                 input_features: Tensor,
@@ -483,7 +496,10 @@ class PETBody(nn.Module):
                 local_mask: Optional[Tensor]=None,
                 return_pair_states: bool = False,
                 pair_hypothesis: Optional[Tensor] = None,
-                ) -> tuple[Tensor, Optional[Tensor], Optional[Tensor]]:
+                physical_pair_mask: Optional[Tensor] = None,
+                isolated_pair_mask: Optional[Tensor] = None,
+                return_event_tokens: bool = False,
+                ):
         """
 
         :param input_features: input features (batch_size, num_objects, num_features)
@@ -491,7 +507,10 @@ class PETBody(nn.Module):
         :param mask:  input features mask (batch_size, num_objects, 1)
         :param time: time input for diffusion model usage.
         :param time_masking: time masking for diffusion model usage (batch_size, num_objects, 1)
-        :return:
+        :param pair_mask: valid latent pairs; defaults to the outer product of the object mask.
+        :param physical_pair_mask: pairs with physical features; defaults to pair_mask.
+        :param isolated_pair_mask: pair subgraph updated without context from outside that subgraph.
+        :return: object outputs, final pairs, initial pairs; optionally append final event tokens.
         """
         if pair_representation is not None:
             if pair_representation.ndim != 4:
@@ -537,6 +556,17 @@ class PETBody(nn.Module):
                     f"got {tuple(pair_mask.shape)}."
                 )
             pair_mask = pair_mask.bool()
+            valid = mask.squeeze(-1).bool()
+            pair_mask = pair_mask & valid[:, :, None] & valid[:, None, :]
+            if physical_pair_mask is None:
+                physical_pair_mask = pair_mask
+            for name, selected_mask in (("physical_pair_mask", physical_pair_mask),
+                                        ("isolated_pair_mask", isolated_pair_mask)):
+                if selected_mask is not None and selected_mask.shape != pair_mask.shape:
+                    raise ValueError(f"{name} must match pair_mask shape {tuple(pair_mask.shape)}")
+            physical_pair_mask = physical_pair_mask.bool() & pair_mask
+            if isolated_pair_mask is not None:
+                isolated_pair_mask = isolated_pair_mask.bool() & pair_mask
         if pair_representation is not None:
             # Keep returned pair state independent from the caller's input tensor.
             pair_representation = pair_representation.clone()
@@ -544,12 +574,25 @@ class PETBody(nn.Module):
         encoded = self.random_drop(input_features)
         encoded = self.feature_embedding(encoded)
 
+        time = time[:, None, None].expand(-1, encoded.shape[1], -1)
+        if time_masking is not None:
+            time = time * time_masking
+        time_emb = self.time_embedding(time) * mask
+
         static_attention_bias = None
         pair_input = None
         if self.attention_bias_type == "SimpleAddition":
-            static_attention_bias = self.simple_pair_bias(pair_representation, pair_mask)
+            static_attention_bias = self.simple_pair_bias(pair_representation, physical_pair_mask)
         elif self.attention_bias_type == "IterativeUpdate":
-            pair_representation = self.pair_embedding(pair_representation, pair_mask)
+            pair_representation = self.pair_embedding(
+                pair_representation.masked_fill(~physical_pair_mask[..., None], 0),
+                physical_pair_mask,
+            )
+            left_time, right_time = self.pair_time_embed_linear(time_emb).chunk(2, dim=-1)
+            pair_scale, pair_shift = (left_time[:, :, None] + right_time[:, None, :]).chunk(2, dim=-1)
+            pair_representation = ((1 + pair_scale) * pair_representation + pair_shift).masked_fill(
+                ~pair_mask[..., None], 0
+            )
             if pair_hypothesis is not None:
                 if pair_hypothesis.shape != pair_representation.shape:
                     raise ValueError("Pair hypothesis must match the embedded pair representation")
@@ -559,13 +602,6 @@ class PETBody(nn.Module):
             pair_input = pair_representation if return_pair_states else None
         if pair_hypothesis is not None and self.attention_bias_type != "IterativeUpdate":
             raise ValueError("Pair hypotheses require PET.attention_bias_type='IterativeUpdate'")
-
-        time = time.unsqueeze(1).unsqueeze(1).repeat(1, encoded.shape[1], 1)
-        if time_masking is not None:
-            time = time * time_masking # (batch_size, num_objects, 1)
-
-        time_emb = self.time_embedding(time)
-        time_emb = time_emb * mask
 
         time_emb = self.time_embed_linear(time_emb)
         scale, shift = torch.chunk(time_emb, 2, dim=-1)
@@ -580,6 +616,24 @@ class PETBody(nn.Module):
             )
             encoded = local_features + encoded  # Combine with original features
 
+        num_event_tokens = self.num_event_tokens
+        if num_event_tokens:
+            # Prepend event tokens after object time/local encoding, with no physical inputs.
+            encoded = torch.cat((self.event_tokens.expand(encoded.shape[0], -1, -1), encoded), dim=1)
+            if attn_mask is not None:
+                read_mask = event_token_read_mask(mask, attn_mask)
+                if attn_mask.ndim == 2:
+                    attn_mask = attn_mask[None, None]
+                elif attn_mask.ndim == 3:
+                    attn_mask = attn_mask[:, None]
+                attn_mask = F.pad(attn_mask.expand(encoded.shape[0], -1, -1, -1),
+                                  (num_event_tokens, 0, num_event_tokens, 0))
+                blocked_value = True if attn_mask.dtype == torch.bool else torch.finfo(attn_mask.dtype).min
+                attn_mask[:, :, num_event_tokens:, :num_event_tokens].masked_fill_(
+                    ~read_mask[:, None], blocked_value,
+                )
+            mask = torch.cat((mask.new_ones(mask.shape[0], num_event_tokens, 1), mask), dim=1)
+
         skip_connection = encoded
         for itransformer, transformer_block in enumerate(self.transformer_blocks):
             attention_bias = static_attention_bias
@@ -587,14 +641,24 @@ class PETBody(nn.Module):
                 if self.use_object_to_pair:
                     pair_representation = (
                         pair_representation
-                        + self.object_to_pair_blocks[itransformer](encoded, pair_mask)
+                        + self.object_to_pair_blocks[itransformer](encoded[:, num_event_tokens:], pair_mask)
                     )
-                pair_representation = self.pair_update_blocks[itransformer](
+                updated_pairs = self.pair_update_blocks[itransformer](
                     pair_representation,
                     pair_mask,
                 )
+                if isolated_pair_mask is not None:
+                    # Isolate the whole subgraph, including incoming/transposed triangles.
+                    isolated_pairs = self.pair_update_blocks[itransformer](
+                        pair_representation.masked_fill(~isolated_pair_mask[..., None], 0),
+                        isolated_pair_mask,
+                    )
+                    updated_pairs = torch.where(isolated_pair_mask[..., None], isolated_pairs, updated_pairs)
+                pair_representation = updated_pairs
                 attention_bias = self.iterative_pair_bias(pair_representation, pair_mask)
 
+            if num_event_tokens and attention_bias is not None:
+                attention_bias = F.pad(attention_bias, (num_event_tokens, 0, num_event_tokens, 0))
             encoded = transformer_block(
                 x=encoded,
                 mask=mask,
@@ -606,7 +670,10 @@ class PETBody(nn.Module):
                 encoded = encoded * mask.float()
 
         output = torch.add(encoded, skip_connection)
-        return output, pair_representation, pair_input
+        result = (output[:, num_event_tokens:], pair_representation, pair_input)
+        if return_event_tokens:
+            return (*result, output[:, :num_event_tokens] if num_event_tokens else None)
+        return result
 
 
 class PositionEmbedding(nn.Module):

@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from evenet.network.body.embedding import LocalEmbeddingLayer, PETBody
@@ -30,6 +31,7 @@ def make_pet(
     talking_head=False,
     norm_type="DynamicTanh",
     use_triangle_multiplication=True,
+    num_event_tokens=0,
 ):
     return PETBody(
         num_feat=4,
@@ -55,6 +57,7 @@ def make_pet(
         use_object_to_pair=use_object_to_pair,
         norm_type=norm_type,
         use_triangle_multiplication=use_triangle_multiplication,
+        num_event_tokens=num_event_tokens,
     ).eval()
 
 
@@ -70,6 +73,110 @@ def make_inputs():
     pair = torch.randn(2, 4, 4, 3) * pair_mask.unsqueeze(-1)
     time = torch.zeros(2)
     return features, mask, pair, pair_mask, time
+
+
+def test_physical_initialization_and_latent_pair_masks_are_independent():
+    model = make_pet("IterativeUpdate", use_object_to_pair=True)
+    features, mask, pair, latent_mask, _ = make_inputs()
+    physical_mask = latent_mask.clone()
+    physical_mask[:, 2:] = False
+    physical_mask[:, :, 2:] = False
+    # Unphysical/projected entries must never seed the physical pair embedding.
+    pair[~physical_mask] = float("nan")
+    output, pl, p0 = model(
+        features, features[..., :2], mask, torch.full((2,), .4),
+        pair_representation=pair, pair_mask=latent_mask,
+        physical_pair_mask=physical_mask, return_pair_states=True,
+    )
+    assert torch.isfinite(output).all() and torch.isfinite(pl).all()
+    assert p0[~physical_mask].count_nonzero() == 0
+    assert pl[latent_mask & ~physical_mask].abs().sum() > 0
+    assert pl[~latent_mask].count_nonzero() == 0
+    pl.square().sum().backward()
+    gradient = model.pair_time_embed_linear.weight.grad
+    assert torch.isfinite(gradient).all() and gradient.abs().sum() > 0
+
+
+def test_pair_time_film_is_identity_initially_and_uses_ordered_effective_times():
+    model = make_pet("IterativeUpdate")
+    features, mask, pair, pair_mask, _ = make_inputs()
+    pair.zero_()
+    time_mask = torch.zeros_like(mask)
+    time_mask[:, 1] = 1
+
+    def initial_state(time):
+        return model(
+            features, features[..., :2], mask, time,
+            pair_representation=pair, pair_mask=pair_mask,
+            time_masking=time_mask, return_pair_states=True,
+        )[2]
+
+    baseline = model.pair_embedding(pair, pair_mask)
+    torch.testing.assert_close(initial_state(torch.full((2,), .4)), baseline, rtol=0, atol=0)
+    with torch.no_grad():
+        model.pair_time_embed_linear.weight.normal_(std=.2)
+    # FourierEmbedding(0) and a bias-free projection keep deterministic FiLM an identity.
+    torch.testing.assert_close(initial_state(torch.zeros(2)), baseline, rtol=0, atol=0)
+    conditioned = initial_state(torch.full((2,), .4))
+    torch.testing.assert_close(conditioned[:, 0, 0], baseline[:, 0, 0], rtol=0, atol=0)
+    assert not torch.allclose(conditioned[:, 0, 1], baseline[:, 0, 1])
+    assert not torch.allclose(conditioned[:, 1, 0], baseline[:, 1, 0])
+    assert not torch.allclose(conditioned[:, 0, 1], conditioned[:, 1, 0])
+    assert not torch.allclose(conditioned, initial_state(torch.full((2,), .7)))
+    assert conditioned[~pair_mask].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("multiplication,attention", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("num_event_tokens", [0, 4])
+def test_restricted_pair_subgraph_blocks_indirect_neutrino_feedback(multiplication, attention, num_event_tokens):
+    model = make_pet(
+        "IterativeUpdate", use_object_to_pair=True,
+        use_triangle_multiplication=multiplication, use_triangle_attention=attention,
+        num_event_tokens=num_event_tokens,
+    )
+    # Exercise trained triangle operations, whose output projections start at zero.
+    with torch.no_grad():
+        for block in model.pair_update_blocks:
+            if multiplication:
+                block.incoming_multiplication.output_projection.weight.normal_(std=.2)
+                block.outgoing_multiplication.output_projection.weight.normal_(std=.2)
+            if attention:
+                block.starting_node_attention.output.weight.normal_(std=.2)
+                block.ending_node_attention.output.weight.normal_(std=.2)
+    features, mask, pair, latent_mask, _ = make_inputs()
+    physical_mask = latent_mask.clone()
+    physical_mask[:, 2:] = False
+    physical_mask[:, :, 2:] = False
+    time_mask = torch.zeros_like(mask)
+    time_mask[:, 2] = mask[:, 2]
+    blocked = torch.zeros(4, 4, dtype=torch.bool)
+    blocked[:2, 2:] = True
+
+    def run(values, restrict, isolate=True):
+        return model(
+            values, values[..., :2], mask, torch.full((2,), .4),
+            pair_representation=pair, pair_mask=latent_mask,
+            physical_pair_mask=physical_mask, time_masking=time_mask,
+            attn_mask=blocked if restrict else None,
+            isolated_pair_mask=physical_mask if restrict and isolate else None,
+        )[:2]
+
+    changed = features.clone()
+    changed[:, 2] += torch.tensor([10., -8., 6., -5.])
+    for restrict in (True, False):
+        output, pl = run(features, restrict)
+        changed_output, changed_pl = run(changed, restrict)
+        if restrict:
+            torch.testing.assert_close(output[:, :2], changed_output[:, :2], rtol=0, atol=0)
+            torch.testing.assert_close(pl[:, :2, :2], changed_pl[:, :2, :2], rtol=0, atol=0)
+        else:
+            assert not torch.allclose(output[0, :2], changed_output[0, :2])
+            assert not torch.allclose(pl[0, :2, :2], changed_pl[0, :2, :2])
+        assert not torch.allclose(pl[0, 2, :2], changed_pl[0, 2, :2])
+        assert pl[~latent_mask].count_nonzero() == 0
+    # An object attention mask alone must not make this test pass.
+    assert not torch.allclose(run(features, True, False)[1][0, :2, :2],
+                              run(changed, True, False)[1][0, :2, :2])
 
 
 def test_no_triangle_has_only_pairwise_updates_and_retains_gradients():
