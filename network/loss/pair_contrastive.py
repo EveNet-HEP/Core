@@ -147,6 +147,19 @@ class PairRelationLabeler:
             (daughter + 1 for layout in self.layouts.values() for _, daughter, *_ in layout),
             default=0,
         )
+        # The layout is static, so build_labels reads it as lookup tables
+        # [process, row, daughter] instead of looping over processes and
+        # truth slots (each loop step forced a GPU->host sync).
+        num_processes = len(event_info.process_names)
+        shape = (num_processes, self.num_assignment_rows, self.num_assignment_daughters)
+        self._slot_exists = torch.zeros(shape, dtype=torch.bool)
+        # Columns: direct_id, local_id, heavy_id, direct_category, local_category.
+        self._slot_metadata = torch.full((*shape, 5), -1, dtype=torch.long)
+        for process_id, layout in self.layouts.items():
+            for row, daughter, *metadata in layout:
+                self._slot_exists[process_id, row, daughter] = True
+                self._slot_metadata[process_id, row, daughter] = torch.tensor(metadata)
+        self._device_tables: dict[torch.device, tuple[Tensor, Tensor]] = {}
 
     @staticmethod
     def _leaf_paths(node, prefix: tuple[str, ...]):
@@ -189,6 +202,13 @@ class PairRelationLabeler:
                 next_id += 1
         return result
 
+    def _tables(self, device: torch.device) -> tuple[Tensor, Tensor]:
+        tables = self._device_tables.get(device)
+        if tables is None:
+            tables = (self._slot_exists.to(device), self._slot_metadata.to(device))
+            self._device_tables[device] = tables
+        return tables
+
     def build_labels(
         self,
         assignments: Tensor,
@@ -209,58 +229,41 @@ class PairRelationLabeler:
             raise ValueError("Assignment targets and pair state use different batches")
 
         device = assignments.device
-        instance_metadata = [
-            torch.full((batch_size, num_objects), -1, dtype=torch.long, device=device)
-            for _ in range(3)
-        ]
-        category_metadata = [
-            torch.full((batch_size, num_objects), -1, dtype=torch.long, device=device)
-            for _ in range(2)
-        ]
-        match_count = torch.zeros(
-            (batch_size, num_objects), dtype=torch.long, device=device
-        )
+        exists, slot_metadata = self._tables(device)
+        num_processes = exists.shape[0]
+        rows, daughters = self.num_assignment_rows, self.num_assignment_daughters
 
-        for process_id, layout in self.layouts.items():
-            event_indices = torch.nonzero(
-                process_ids.reshape(-1).long().eq(process_id), as_tuple=False
-            ).flatten()
-            if event_indices.numel() == 0:
-                continue
-            for (
-                row,
-                daughter,
-                direct_id,
-                local_id,
-                heavy_id,
-                direct_category,
-                local_category,
-            ) in layout:
-                object_indices = assignments[event_indices, row, daughter].long()
-                valid = (
-                    assignment_index_mask[event_indices, row, daughter].bool()
-                    & object_indices.ge(0)
-                    & object_indices.lt(num_objects)
-                )
-                event = event_indices[valid]
-                obj = object_indices[valid]
-                if event.numel() == 0:
-                    continue
-                match_count.index_put_(
-                    (event, obj),
-                    torch.ones_like(event),
-                    accumulate=True,
-                )
-                for target, value in zip(
-                    instance_metadata,
-                    (direct_id, local_id, heavy_id),
-                ):
-                    target[event, obj] = value
-                for target, value in zip(
-                    category_metadata,
-                    (direct_category, local_category),
-                ):
-                    target[event, obj] = value
+        # Every truth slot of every event at once: [B, R, K].
+        process = process_ids.reshape(-1).long()
+        known = process.ge(0) & process.lt(num_processes)
+        process = process.clamp(0, max(num_processes - 1, 0))
+        object_indices = assignments[:, :rows, :daughters].long()
+        slot_valid = (
+            exists[process]
+            & known[:, None, None]
+            & assignment_index_mask[:, :rows, :daughters].bool()
+            & object_indices.ge(0)
+            & object_indices.lt(num_objects)
+        )
+        # Scatter slots onto objects; invalid slots go to one extra dump cell,
+        # so no data-dependent indexing (and no sync) is needed.
+        dump = batch_size * num_objects
+        event = torch.arange(batch_size, device=device)[:, None, None]
+        target = torch.where(
+            slot_valid,
+            event * num_objects + object_indices.clamp(0, max(num_objects - 1, 0)),
+            dump,
+        ).reshape(-1)
+        match_count = torch.zeros(dump + 1, dtype=torch.long, device=device)
+        match_count.scatter_add_(0, target, torch.ones_like(target))
+        match_count = match_count[:dump].view(batch_size, num_objects)
+        # Objects matched more than once are invalid below, so which of their
+        # writes wins does not matter.
+        metadata = torch.full((dump + 1, 5), -1, dtype=torch.long, device=device)
+        metadata.index_put_((target,), slot_metadata[process].reshape(-1, 5))
+        metadata = metadata[:dump].view(batch_size, num_objects, 5)
+        instance_metadata = [metadata[..., column] for column in range(3)]
+        category_metadata = [metadata[..., column] for column in (3, 4)]
 
         object_valid = match_count.eq(1)
         direct, local, heavy = instance_metadata
@@ -298,10 +301,10 @@ class PairRelationLabeler:
         bucket = torch.full(
             valid_pairs.shape, -1, dtype=torch.long, device=device
         )
-        bucket[valid_pairs & ~relations[..., 0]] = BUCKETS["unrelated"]
-        bucket[relations[..., 0] & ~relations[..., 1]] = BUCKETS["heavy_ancestor"]
-        bucket[relations[..., 1] & ~relations[..., 2]] = BUCKETS["decay_system"]
-        bucket[relations[..., 2]] = BUCKETS["sibling"]
+        bucket.masked_fill_(valid_pairs & ~relations[..., 0], BUCKETS["unrelated"])
+        bucket.masked_fill_(relations[..., 0] & ~relations[..., 1], BUCKETS["heavy_ancestor"])
+        bucket.masked_fill_(relations[..., 1] & ~relations[..., 2], BUCKETS["decay_system"])
+        bucket.masked_fill_(relations[..., 2], BUCKETS["sibling"])
         return {
             "relations": relations,
             "categories": categories,
@@ -438,7 +441,7 @@ class HierarchicalPairContrastiveLoss:
             as_tuple=False,
         ).flatten()
         loss_sum = z.sum() * 0.0
-        valid_count = 0
+        valid_count = z.new_zeros(())
         counts = {
             "num_same_event_positives": z.new_zeros(()),
             "num_cross_event_positives": z.new_zeros(()),
@@ -455,24 +458,29 @@ class HierarchicalPairContrastiveLoss:
             random_negative = self._sample_random_negatives(random_candidates)
             negative = endpoint_negative | random_negative
             valid = positive.any(dim=1) & negative.any(dim=1)
-            if not valid.any():
-                continue
-            # Filter before logsumexp: empty groups must not produce NaN gradients.
+            # Anchors without a positive or a negative would give NaN (and NaN
+            # gradients) in logsumexp. Instead of dropping their rows (a
+            # data-dependent shape, i.e. a GPU->host sync per chunk), give
+            # them a finite stand-in (zero logits, every candidate in both
+            # groups) and zero their loss.
+            row_valid = valid.unsqueeze(1)
             per_anchor = self._anchor_losses(
-                logits[valid], positive[valid], negative[valid],
+                logits.masked_fill(~row_valid, 0.0),
+                positive | ~row_valid,
+                negative | ~row_valid,
             )
-            loss_sum = loss_sum + per_anchor.sum()
-            valid_count += int(valid.sum())
+            loss_sum = loss_sum + per_anchor.masked_fill(~valid, 0.0).sum()
+            valid_count = valid_count + valid.sum()
             counts["num_same_event_positives"] += (
-                positive[valid] & same_event[valid]
+                positive & same_event & row_valid
             ).sum()
             counts["num_cross_event_positives"] += (
-                positive[valid] & ~same_event[valid]
+                positive & ~same_event & row_valid
             ).sum()
-            counts["num_endpoint_negatives"] += endpoint_negative[valid].sum()
-            counts["num_random_negatives"] += random_negative[valid].sum()
+            counts["num_endpoint_negatives"] += (endpoint_negative & row_valid).sum()
+            counts["num_random_negatives"] += (random_negative & row_valid).sum()
 
-        count = z.new_tensor(float(valid_count))
+        count = valid_count.to(z.dtype)
         return loss_sum / count.clamp_min(1.0), count, counts
 
     def _anchor_losses(self, logits: Tensor, positive: Tensor, negative: Tensor) -> Tensor:
