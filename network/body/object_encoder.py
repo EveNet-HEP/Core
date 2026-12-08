@@ -23,9 +23,12 @@ class ObjectEncoder(nn.Module):
             dropout: float,
             skip_connection: bool = False,
             encoder_skip_connection: bool = False,
-            conditioned: bool = False
+            conditioned: bool = False,
+            num_event_tokens: int = 0,
     ):
         super(ObjectEncoder, self).__init__()
+        if type(num_event_tokens) is not int or num_event_tokens < 0:
+            raise ValueError("num_event_tokens must be a non-negative integer")
 
         self.point_cloud_bridge = create_residual_connection(
             skip_connection=True,
@@ -74,13 +77,19 @@ class ObjectEncoder(nn.Module):
             input_dim=hidden_dim,
             output_dim=output_dim,
         )
+        self.event_context_projection = nn.Sequential(
+            nn.Linear(num_event_tokens * input_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, output_dim),
+        ) if num_event_tokens else None
 
     def forward(self,
                 encoded_vectors: Tensor,
                 mask: Tensor,
                 condition_vectors: Tensor,
                 condition_mask: Tensor,
-                cond_vector: Tensor = None) -> Tuple[Tensor, Tensor]:
+                cond_vector: Tensor = None,
+                event_tokens: Tensor = None) -> Tuple[Tensor, Tensor]:
         """
 
         :param encoded_vectors: (batch_size, num_vectors, hidden_dim)
@@ -156,4 +165,9 @@ class ObjectEncoder(nn.Module):
 
         particle_vector, encoded_vectors, condition_vectors = combined_vectors[:, 0, :], combined_vectors[:, 1: (1+num_vectors) , :], combined_vectors[:, (1 + num_vectors):, :]
 
+        if event_tokens is not None:
+            # Read shared summaries without inserting them into the object/global sequence.
+            if self.event_context_projection is None:
+                raise ValueError("Event-token readout requires num_event_tokens > 0")
+            particle_vector = particle_vector + self.event_context_projection(event_tokens.flatten(start_dim=1))
         return encoded_vectors, condition_vectors, particle_vector

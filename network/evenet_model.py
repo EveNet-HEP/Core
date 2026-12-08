@@ -161,6 +161,9 @@ class EveNetModel(nn.Module):
 
         # [1] Body
         pet_config = self.network_cfg.Body.PET
+        self.allow_neutrino_to_observed_attention = pet_config.get(
+            "allow_neutrino_to_observed_attention", False
+        )
         pair_input_dim = self.PairCreator.output_dim if self.enable_pair_creator else 0
         num_local_transformers = pet_config.get("num_local_transformers", None)
         if num_local_transformers is None:
@@ -189,6 +192,7 @@ class EveNetModel(nn.Module):
             use_triangle_multiplication=pet_config.get("use_triangle_multiplication", True),
             use_object_to_pair=pet_config.get("use_object_to_pair", False),
             norm_type=pet_config.get("norm_type", "DynamicTanh"),
+            num_event_tokens=pet_config.get("num_event_tokens", 0),
         )
 
         pair_contrastive_cfg = self.options.Training.Components.get(
@@ -223,6 +227,7 @@ class EveNetModel(nn.Module):
             conditioned=False,
             skip_connection=obj_encoder_cfg.skip_connection,
             encoder_skip_connection=obj_encoder_cfg.encoder_skip_connection,
+            num_event_tokens=self.PET.num_event_tokens,
         )
 
         # [3] Classification Head
@@ -327,6 +332,18 @@ class EveNetModel(nn.Module):
             )
 
         # [6-2] Event Generation Head (Recon-Level)
+        for head_name, enabled in (
+            ("ReconGeneration", self.include_point_cloud_generation),
+            ("TruthGeneration", self.include_neutrino_generation),
+        ):
+            if enabled and self.network_cfg[head_name].get("use_pair_representation", False) and (
+                not self.enable_pair_creator or pet_config.get("attention_bias_type") != "IterativeUpdate"
+            ):
+                raise ValueError(
+                    f"{head_name}.use_pair_representation requires PairCreator and "
+                    "PET.attention_bias_type='IterativeUpdate'"
+                )
+        generation_pair_dim = pet_config.get("pair_dim") or pet_config.hidden_dim
         if self.include_point_cloud_generation:
             self.generation_pc_condition_indices = self.event_info.generation_pc_condition_indices
             self.generation_pc_indices = self.event_info.generation_pc_indices
@@ -343,6 +360,9 @@ class EveNetModel(nn.Module):
                 layer_scale_init=self.network_cfg.ReconGeneration.layer_scale_init,
                 drop_probability=self.network_cfg.ReconGeneration.drop_probability,
                 feature_drop=self.network_cfg.ReconGeneration.feature_drop,
+                num_event_tokens=self.PET.num_event_tokens,
+                use_pair_representation=self.network_cfg.ReconGeneration.get("use_pair_representation", False),
+                pair_dim=generation_pair_dim,
             )
 
         # [6-3] Event Generation Head (Truth-Level)
@@ -361,7 +381,10 @@ class EveNetModel(nn.Module):
                 drop_probability=self.network_cfg.TruthGeneration.drop_probability,
                 feature_drop=self.network_cfg.TruthGeneration.feature_drop,
                 position_encode=self.network_cfg.TruthGeneration.neutrino_position_encode,
-                max_position_length=self.network_cfg.TruthGeneration.max_position_length
+                max_position_length=self.network_cfg.TruthGeneration.max_position_length,
+                num_event_tokens=self.PET.num_event_tokens,
+                use_pair_representation=self.network_cfg.TruthGeneration.get("use_pair_representation", False),
+                pair_dim=generation_pair_dim,
             )
             self.neutrino_position_encode = self.network_cfg.TruthGeneration.neutrino_position_encode
 
@@ -538,7 +561,9 @@ class EveNetModel(nn.Module):
             torch.ones(n_invis, dtype=torch.bool, device=self.device)
         ], dim=0)  # (L,)
         # Rule: visible query (False) cannot attend to invisible key (True)
-        invisible_attn_mask = (~is_invisible_query[:, None]) & is_invisible_query[None, :]  # (L, L) , Q->K
+        invisible_attn_mask = None if self.allow_neutrino_to_observed_attention else (
+            (~is_invisible_query[:, None]) & is_invisible_query[None, :]
+        )  # (L, L), True blocks Q -> K.
 
         #########################
         ## Input normalization ##
@@ -593,6 +618,7 @@ class EveNetModel(nn.Module):
 
         outputs = dict()
         pair_representations = dict()
+        event_representations = dict()
         refinement_steps = {}
         refinement_depth = None
         if schedules is None:
@@ -668,6 +694,8 @@ class EveNetModel(nn.Module):
 
             pair_features = None
             pair_mask = None
+            physical_pair_mask = None
+            isolated_pair_mask = None
             if self.enable_pair_creator:
                 if schedule_name == "generation":
                     pair_source = full_input_point_cloud
@@ -686,9 +714,16 @@ class EveNetModel(nn.Module):
                     normalized=pair_source_is_normalized,
                     output_size=full_input_point_cloud.shape[1],
                 )
+                physical_pair_mask = pair_mask
+                if schedule_name == "neutrino_generation" and self.PET.attention_bias_type == "IterativeUpdate":
+                    valid = full_input_point_cloud_mask.squeeze(-1).bool()
+                    pair_mask = valid[:, :, None] & valid[:, None, :]
+                    if not self.allow_neutrino_to_observed_attention:
+                        isolated_pair_mask = physical_pair_mask
                 pair_representations[schedule_name] = {
                     "raw": pair_features,
                     "mask": pair_mask,
+                    "physical_mask": physical_pair_mask,
                 }
 
             #############################
@@ -726,11 +761,14 @@ class EveNetModel(nn.Module):
                 mask=full_input_point_cloud_mask,
                 pair_representation=pair_features,
                 pair_mask=pair_mask,
+                physical_pair_mask=physical_pair_mask,
+                isolated_pair_mask=isolated_pair_mask,
                 attn_mask=full_attn_mask,
                 time=full_time,
                 time_masking=time_masking,
                 local_mask=local_mask,
                 return_pair_states=return_pair_states,
+                return_event_tokens=True,
             )
             refined = None
             if self.refinement_enabled and schedule_name == "deterministic":
@@ -742,9 +780,11 @@ class EveNetModel(nn.Module):
                 refined, refinement_steps = self._refine(
                     pet_inputs, full_global_conditions, global_conditions_mask, refinement_depth,
                 )
-                full_input_point_cloud, pair_output, pair_input = refined["pet"]
+                full_input_point_cloud, pair_output, pair_input, event_tokens = refined["pet"]
             else:
-                full_input_point_cloud, pair_output, pair_input = self.PET(**pet_inputs)
+                full_input_point_cloud, pair_output, pair_input, event_tokens = self.PET(**pet_inputs)
+            if event_tokens is not None:
+                event_representations[schedule_name] = event_tokens
             if self.enable_pair_creator:
                 pair_representations[schedule_name]["p0"] = pair_input
                 pair_representations[schedule_name]["pl"] = pair_output
@@ -758,7 +798,8 @@ class EveNetModel(nn.Module):
                         encoded_vectors=full_input_point_cloud,
                         mask=full_input_point_cloud_mask,
                         condition_vectors=full_global_conditions,
-                        condition_mask=global_conditions_mask
+                        condition_mask=global_conditions_mask,
+                        event_tokens=event_tokens,
                     )
                 else:
                     embeddings, embedded_global_conditions, event_token = refined["objects"]
@@ -834,6 +875,9 @@ class EveNetModel(nn.Module):
                     label=class_label,
                     attn_mask=full_attn_mask,
                     time_masking=time_masking,
+                    event_tokens=event_tokens,
+                    pair_state=pair_output,
+                    pair_mask=pair_mask,
                 )
                 generations["point_cloud"] = {
                     "vector": pred_point_cloud_vector[..., self.generation_pc_indices] * noise_mask,
@@ -852,7 +896,10 @@ class EveNetModel(nn.Module):
                     label=class_label,
                     attn_mask=full_attn_mask,
                     time_masking=time_masking,
-                    position_encode=(self.neutrino_position_encode and schedule_name == "neutrino_generation")
+                    position_encode=(self.neutrino_position_encode and schedule_name == "neutrino_generation"),
+                    event_tokens=event_tokens,
+                    pair_state=pair_output,
+                    pair_mask=pair_mask,
                 )
                 generations["neutrino"] = {
                     "vector": pred_point_cloud_vector[:, is_invisible_query, :],
@@ -876,6 +923,8 @@ class EveNetModel(nn.Module):
             "segmentation-mask": outputs.get("deterministic", {}).get("segmentation-out", {}).get("pred_masks", None),
             "segmentation-aux": outputs.get("deterministic", {}).get("segmentation-out", {}).get("aux_outputs", None)
         }
+        if self.PET.num_event_tokens:
+            result["event_tokens"] = event_representations
         if self.refinement_enabled:
             result["refinement_steps"] = refinement_steps
             result["refinement_depth"] = refinement_depth
@@ -896,6 +945,7 @@ class EveNetModel(nn.Module):
                 objects = self.ObjectEncoder(
                     encoded_vectors=pet[0], mask=pet_inputs["mask"],
                     condition_vectors=global_conditions, condition_mask=global_mask,
+                    event_tokens=pet[3],
                 )
                 segmentation = self.Segmentation(
                     memory=objects[0], memory_mask=pet_inputs["mask"],
@@ -995,7 +1045,7 @@ class EveNetModel(nn.Module):
                 x=noise_x.clone(),
                 mask=noise_mask,
             )[..., self.local_feature_indices]
-            input_point_cloud, _, _ = self.PET(
+            input_point_cloud, pair_output, _, event_tokens = self.PET(
                 input_features=noise_x,
                 input_points=local_points,
                 mask=noise_mask,
@@ -1004,6 +1054,7 @@ class EveNetModel(nn.Module):
                 attn_mask=attn_mask,
                 time=time,
                 time_masking=time_masking,
+                return_event_tokens=True,
             )
             pred_point_cloud_vector = self.ReconGeneration(
                 x=input_point_cloud,
@@ -1015,6 +1066,9 @@ class EveNetModel(nn.Module):
                 label=class_label,
                 attn_mask=attn_mask,
                 time_masking=time_masking,
+                event_tokens=event_tokens,
+                pair_state=pair_output,
+                pair_mask=pair_mask,
             )
             return pred_point_cloud_vector * noise_x_mask
 
@@ -1058,7 +1112,9 @@ class EveNetModel(nn.Module):
                 torch.ones(n_invis, dtype=torch.bool, device=self.device)
             ], dim=0)  # (L,)
             # Rule: visible query (False) cannot attend to invisible key (True)
-            invisible_attn_mask = (~is_invisible_query[:, None]) & is_invisible_query[None, :]  # (L, L) , Q->K
+            invisible_attn_mask = None if self.allow_neutrino_to_observed_attention else (
+                (~is_invisible_query[:, None]) & is_invisible_query[None, :]
+            )
 
             full_input_point_cloud = torch.cat([input_point_cloud, invisible_point_cloud_projected], dim=1)
             full_input_point_cloud_mask = torch.cat([input_point_cloud_mask, invisible_point_cloud_mask], dim=1)
@@ -1078,16 +1134,25 @@ class EveNetModel(nn.Module):
                 normalized=False,
                 output_size=full_input_point_cloud.shape[1],
             )
+            physical_pair_mask = pair_mask
+            isolated_pair_mask = None
+            if self.enable_pair_creator and self.PET.attention_bias_type == "IterativeUpdate":
+                valid = full_input_point_cloud_mask.squeeze(-1).bool()
+                pair_mask = valid[:, :, None] & valid[:, None, :]
+                if not self.allow_neutrino_to_observed_attention:
+                    isolated_pair_mask = physical_pair_mask
             local_points = F.pad(
                 raw_input_point_cloud,
                 (0, 0, 0, full_input_point_cloud.shape[1] - raw_input_point_cloud.shape[1]),
             )[..., self.local_feature_indices]
-            full_input_point_cloud, _, _ = self.PET(
+            full_input_point_cloud, pair_output, _, event_tokens = self.PET(
                 input_features=full_input_point_cloud,
                 input_points=local_points,
                 mask=full_input_point_cloud_mask,
                 pair_representation=pair_features,
                 pair_mask=pair_mask,
+                physical_pair_mask=physical_pair_mask,
+                isolated_pair_mask=isolated_pair_mask,
                 attn_mask=full_attn_mask,
                 time=full_time,
                 time_masking=time_masking,
@@ -1095,6 +1160,7 @@ class EveNetModel(nn.Module):
                     input_point_cloud_mask,
                     torch.zeros_like(invisible_point_cloud_mask),
                 ], dim=1),
+                return_event_tokens=True,
             )
 
             pred_point_cloud_vector = self.TruthGeneration(
@@ -1107,7 +1173,10 @@ class EveNetModel(nn.Module):
                 label=class_label,
                 attn_mask=full_attn_mask,
                 time_masking=time_masking,
-                position_encode=self.neutrino_position_encode
+                position_encode=self.neutrino_position_encode,
+                event_tokens=event_tokens,
+                pair_state=pair_output,
+                pair_mask=pair_mask,
             )
 
             return pred_point_cloud_vector[:, is_invisible_query, :]

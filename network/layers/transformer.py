@@ -378,7 +378,7 @@ class GeneratorTransformerBlockModule(nn.Module):
             self.layer_scale1 = LayerScale(layer_scale_init, projection_dim)
             self.layer_scale2 = LayerScale(layer_scale_init, projection_dim)
 
-    def forward(self, x, cond_token, mask=None, attn_mask=None):
+    def forward(self, x, cond_token, mask=None, attn_mask=None, attn_bias=None):
         """
         :param x: point_cloud (batch_size, num_objects, projection_dim)
         :param cond_token: (batch_size, 1, projection_dim)
@@ -387,7 +387,18 @@ class GeneratorTransformerBlockModule(nn.Module):
         x1 = self.norm1(x)
         padding_mask = ~(mask.squeeze(2).bool()) if mask is not None else None
 
-        if (attn_mask is not None) and (attn_mask.dim() == 3):
+        if attn_bias is not None:
+            # Reuse PET's mask composition; no trainable layers are shared.
+            combined_bias = TransformerBlockModule._prepare_attention_bias(
+                self, x, attn_bias=attn_bias, attn_mask=attn_mask,
+            )
+            if padding_mask is not None:
+                combined_bias = combined_bias.masked_fill(
+                    padding_mask[:, None, None, :], torch.finfo(combined_bias.dtype).min,
+                )
+            attn_mask = combined_bias.flatten(0, 1)
+            padding_mask = None
+        elif (attn_mask is not None) and (attn_mask.dim() == 3):
             batch_size, tgt_len, src_len = attn_mask.size()
             attn_mask = attn_mask.view(batch_size, 1, tgt_len, src_len)
             attn_mask = attn_mask.expand(batch_size, self.num_heads, tgt_len, src_len)
