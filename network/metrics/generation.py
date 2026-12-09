@@ -504,6 +504,23 @@ class GenerationMetrics:
             return self.special_bins[name], self.special_bins_centers[name]
         return self.bins, self.bin_centers
 
+    def export_arrays(self) -> dict:
+        """Plot data after the GPU reduction: generated vs true histograms per
+        distribution and process (rows follow ``generation/classes``), the bin
+        edges, and generated-vs-true 2-D maps where events are paired."""
+        out = {}
+        for name, per_class in self.histogram.items():
+            bins, _ = self._bins_for(name)
+            key = f"generation/{name}"
+            out[f"{key}/generated"] = np.stack([per_class[c] for c in self.class_names]).astype(np.float32)
+            out[f"{key}/truth"] = np.stack([self.truth_histogram[name][c] for c in self.class_names]).astype(np.float32)
+            out[f"{key}/bins"] = np.asarray(bins, dtype=np.float32)
+            if name in self.histogram_2d:
+                out[f"{key}/hist2d"] = np.stack([self.histogram_2d[name][c] for c in self.class_names]).astype(np.float32)
+        if out:
+            out["generation/classes"] = np.array([str(c) for c in self.class_names])
+        return out
+
     def plot_histogram(self):
         """Figures only: truth vs generated per feature, and 2-D maps for neutrinos."""
         figs = dict()
@@ -707,6 +724,13 @@ def shared_step(
 
 
 @time_decorator(name="[Generation] shared_epoch_end")
+
+def _offer_plot_data(logger, arrays: dict) -> None:
+    """Hand plot data (arrays) to loggers that keep it (``add_plot_data``)."""
+    add = getattr(logger, "add_plot_data", None)
+    if add is not None and arrays:
+        add(arrays)
+
 def shared_epoch_end(
         global_rank,
         metrics_valid: GenerationMetrics,
@@ -726,6 +750,7 @@ def shared_epoch_end(
         metrics_train.reduce_across_gpus()
 
     if global_rank == 0:
+        _offer_plot_data(logger, metrics_valid.export_arrays())
         logger.log(metrics_valid.summary())
         if make_figures:
             for name, fig in metrics_valid.plot_histogram().items():

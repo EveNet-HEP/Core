@@ -292,6 +292,23 @@ class SegmentationMetrics:
                         torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.SUM)
                         self.process_matching[process_label][num_q][key] = tensor.item()
 
+    def export_arrays(self, prefix: str = "") -> dict:
+        """Plot data after the GPU reduction: resonance-type confusion matrix,
+        predicted-vs-true resonance count matrix, and mask-score histograms per
+        resonance type split by (class right/wrong) x (mask right/wrong)."""
+        key = f"{prefix}segmentation"
+        kinds = ["true-cls-true-mask", "false-cls-true-mask", "true-cls-false-mask", "false-cls-false-mask"]
+        out = {
+            f"{key}/confusion": self.matrix.astype(np.int64),
+            f"{key}/classes": np.array([str(c) for c in self.clusters_label.keys()]),
+            f"{key}/count_confusion": self.matrix_number.astype(np.int64),
+            f"{key}/score_bins": self.bins.astype(np.float32),
+            f"{key}/score_kinds": np.array(kinds),
+        }
+        for cluster, dists in self.score_distribution.items():
+            out[f"{key}/score/{cluster}"] = np.stack([np.asarray(dists[k]) for k in kinds]).astype(np.float32)
+        return out
+
     def assign_train_result(self, train_matrix=None, train_matrix_number=None, score_distribution=None):
         self.train_matrix = train_matrix
         self.train_matrix_number = train_matrix_number
@@ -571,6 +588,13 @@ def shared_step(
 
 
 @time_decorator(name="[Segmentation] shared_epoch_end")
+
+def _offer_plot_data(logger, arrays: dict) -> None:
+    """Hand plot data (arrays) to loggers that keep it (``add_plot_data``)."""
+    add = getattr(logger, "add_plot_data", None)
+    if add is not None and arrays:
+        add(arrays)
+
 def shared_epoch_end(
     global_rank,
     metrics_valid: SegmentationMetrics,
@@ -594,6 +618,7 @@ def shared_epoch_end(
             metrics_train.matrix_number if metrics_train is not None else None,
             metrics_train.score_distribution if metrics_train is not None else None
         )
+        _offer_plot_data(logger, metrics_valid.export_arrays(prefix=prefix))
         if make_figures:
             fig_cm, fig_cm_num = metrics_valid.plot_cm(normalize=True)
             logger.log({

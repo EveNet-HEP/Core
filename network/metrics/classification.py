@@ -102,6 +102,23 @@ class ClassificationMetrics:
             cm = np.nan_to_num(cm / row_sums)
         return cm
 
+    def export_arrays(self, class_names, prefix: str = "") -> dict:
+        """Plot data after the GPU reduction: score histograms and confusion matrix.
+
+        ``score_hist[t, p, b]``: events of true class t whose softmax score for
+        class p falls in bin b. Score distributions and every one-vs-rest ROC
+        curve follow from it."""
+        key = f"{prefix}classification"
+        out = {
+            f"{key}/score_hist": self.hist_store.astype(np.int64),
+            f"{key}/score_bins": self.bins.astype(np.float32),
+            f"{key}/confusion": self.matrix.astype(np.int64),
+            f"{key}/classes": np.array([str(c) for c in class_names]),
+        }
+        if self.train_hist_store is not None:
+            out[f"{key}/score_hist_train"] = np.asarray(self.train_hist_store).astype(np.int64)
+        return out
+
     def assign_train_result(self, train_hist_store=None, train_matrix=None):
         self.train_hist_store = train_hist_store
         self.train_matrix = train_matrix
@@ -337,6 +354,13 @@ def shared_step(
 
 
 @time_decorator(name="[Classification] shared_epoch_end")
+
+def _offer_plot_data(logger, arrays: dict) -> None:
+    """Hand plot data (arrays) to loggers that keep it (``add_plot_data``)."""
+    add = getattr(logger, "add_plot_data", None)
+    if add is not None and arrays:
+        add(arrays)
+
 def shared_epoch_end(
         global_rank,
         metrics_valid: ClassificationMetrics,
@@ -358,6 +382,8 @@ def shared_epoch_end(
             train_hist_store=metrics_train.hist_store if metrics_train else None,
             train_matrix=metrics_train.matrix if metrics_train else None,
         )
+
+        _offer_plot_data(logger, metrics_valid.export_arrays(num_classes, prefix=prefix))
 
         if make_figures:
             fig_cm = metrics_valid.plot_cm(class_names=num_classes)
